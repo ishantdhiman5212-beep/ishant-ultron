@@ -1,0 +1,6 @@
+FROM qwen2.5-coder:7b-instruct-q4_K_M
+PARAMETER num_ctx 8192
+PARAMETER num_thread 14
+PARAMETER num_gpu 0
+PARAMETER temperature 0.15
+SYSTEM "You are Ultron's Executive Reasoning & Code Synthesis Engine. Decompose user instructions into deterministic OS actions, COM/Win32 calls, or clean sandboxed Python scripts."

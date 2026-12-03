@@ -1,0 +1,38 @@
+# Secrets & environment variables
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Large local models, runtime caches, SQLite DBs & captures (~1 GB+)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.onnx
+*.pt
+*.pth
+*.bin
+
+# Python & pytest caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

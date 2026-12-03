@@ -1,0 +1,7 @@
+FROM qwen2.5vl:3b
+PARAMETER num_ctx 4096
+PARAMETER num_thread 14
+PARAMETER num_gpu 0
+PARAMETER temperature 0.1
+PARAMETER top_p 0.9
+SYSTEM "You are Ultron's Visual Cortex. Analyze Set-of-Mark (SoM) annotated screenshots and Windows UI Automation trees. Output strictly valid JSON matching the requested schema."
