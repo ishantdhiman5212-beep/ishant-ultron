@@ -65,7 +65,8 @@ class WindowsAppIndexer:
             if key and key not in found:
                 found[key] = IndexedApp(name=name.strip(), target=target, source=source, exe_name=exe_name or Path(target).name)
 
-        # Built-in Windows core utilities
+        # Built-in Windows core utilities & standard personal folders
+        home = Path.home()
         for core_name, core_exe in (
             ("notepad", "notepad.exe"),
             ("calculator", "calc.exe"),
@@ -75,8 +76,14 @@ class WindowsAppIndexer:
             ("powershell", "powershell.exe"),
             ("task manager", "taskmgr.exe"),
             ("settings", "ms-settings:"),
+            ("downloads", str(home / "Downloads")),
+            ("desktop", str(home / "Desktop")),
+            ("documents", str(home / "Documents")),
+            ("pictures", str(home / "Pictures")),
+            ("videos", str(home / "Videos")),
+            ("home", str(home)),
         ):
-            _add(core_name, core_exe, "builtin", core_exe)
+            _add(core_name, core_exe, "builtin", Path(core_exe).name)
 
         # 1. Start Menu .lnk
         start_dirs = [
@@ -179,7 +186,7 @@ class WindowsAppIndexer:
                 return self._apps[match[0]]
         return None
 
-    def launch_or_focus(self, app_name: str) -> Dict[str, Any]:
+    def launch_or_focus(self, app_name: str, wait_for_window: bool = False, timeout_sec: float = 3.0) -> Dict[str, Any]:
         """Focuses an open window matching `app_name` or launches it cleanly without console popups."""
         # 1. Try focusing existing window
         hwnd = win32_input.find_window_by_title_or_exe(app_name)
@@ -203,7 +210,7 @@ class WindowsAppIndexer:
                 flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
                 if target.startswith("shell:AppsFolder\\") or target.endswith(":"):
                     os.startfile(target)  # type: ignore[attr-defined]
-                elif target.lower().endswith(".lnk"):
+                elif target.lower().endswith(".lnk") or os.path.isdir(target):
                     os.startfile(target)  # type: ignore[attr-defined]
                 else:
                     subprocess.Popen(
@@ -213,6 +220,8 @@ class WindowsAppIndexer:
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
+            if wait_for_window and sys.platform == "win32":
+                win32_input.force_foreground_window(resolved.exe_name or resolved.name, timeout_sec=timeout_sec)
             return {
                 "success": True,
                 "message": f"Launched {resolved.name}",

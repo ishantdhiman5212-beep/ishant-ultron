@@ -67,6 +67,40 @@ class OpenCodeBridge:
         self.default_attach_url = default_attach_url
         self._lock = threading.RLock()
         self.last_session_id: str = ""
+        self._granted_permission_until: float = 0.0
+        self._granted_prompt_hint: str = ""
+
+    def grant_permission(self, prompt: str = "", ttl_sec: float = 120.0) -> None:
+        """Grants a short-lived one-shot authorization for OpenCode execution."""
+        with self._lock:
+            self._granted_permission_until = time.time() + max(5.0, float(ttl_sec))
+            self._granted_prompt_hint = str(prompt or "").strip().lower()
+
+    def revoke_permission(self) -> None:
+        """Immediately revokes any pending one-shot OpenCode authorization."""
+        with self._lock:
+            self._granted_permission_until = 0.0
+            self._granted_prompt_hint = ""
+
+    def has_permission(self, prompt: str = "") -> bool:
+        """Checks whether an unexpired one-shot user permission grant exists."""
+        with self._lock:
+            if time.time() > self._granted_permission_until:
+                self._granted_permission_until = 0.0
+                self._granted_prompt_hint = ""
+                return False
+            if self._granted_prompt_hint and prompt:
+                return self._granted_prompt_hint in prompt.lower() or prompt.lower() in self._granted_prompt_hint
+            return True
+
+    def consume_permission(self, prompt: str = "") -> bool:
+        """Atomically verifies and consumes a one-shot OpenCode permission grant."""
+        with self._lock:
+            if not self.has_permission(prompt):
+                return False
+            self._granted_permission_until = 0.0
+            self._granted_prompt_hint = ""
+            return True
 
     @staticmethod
     def find_executable() -> Optional[str]:
@@ -212,12 +246,20 @@ class OpenCodeBridge:
         cancel_event: Optional[threading.Event] = None,
         tx_ledger: Optional[TransactionalLedger] = None,
         on_event: Optional[Callable[[OpenCodeEvent], None]] = None,
+        require_permission: bool = False,
+        approved: bool = False,
     ) -> OpenCodeResult:
         """
         Executes headless OpenCode task synchronously on a Ryzen [8..15] compute thread
         with transactional pre-snapshot, <5ms KillSwitch PID tracking, and post-AST audit.
         """
         t0 = time.perf_counter_ns()
+        if require_permission and not (approved or self.consume_permission(prompt)):
+            return OpenCodeResult(
+                success=False,
+                error="OPENCODE_PERMISSION_REQUIRED: Explicit user permission is required before running OpenCode.",
+                duration_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 2),
+            )
         try:
             hardware_governor.pin_thread_affinity("compute")
         except Exception:

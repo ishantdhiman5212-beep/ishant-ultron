@@ -3,8 +3,9 @@ Project Ultron v4.0 - Deterministic 4-Tier Action Firewall
 Categorizes every planned OS and dynamic action into Tier 0 (Safe) to Tier 3 (Hard Blocked).
 """
 
-import re
 import logging
+import re
+import unicodedata
 from enum import IntEnum
 from pathlib import Path
 from typing import Dict, Any, Tuple, List, Optional
@@ -23,8 +24,37 @@ class RiskTier(IntEnum):
     TIER_3_FORBIDDEN = 3  # Hard blocked (Diskpart, format, system wipe, credential theft)
 
 
+def visible_sanitized_preview(text: str) -> str:
+    """
+    Renders hidden whitespace, zero-width chars, and Unicode bidirectional overrides explicitly
+    (`[U+202E]`, `↵`, `⇥`) so HITL approval previews cannot hide adversarial characters.
+    """
+    s = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    out: List[str] = []
+    for ch in s:
+        if ch == "\n":
+            out.append("↵\n")
+        elif ch == "\t":
+            out.append("⇥")
+        elif unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") or ch in "\u115f\u1160\u3164\uffa0":
+            out.append(f"[U+{ord(ch):04X}]")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 class ActionFirewall:
     """Evaluates planned agent actions and enforces risk boundaries."""
+
+    _HARMLESS_UI_WORDS = re.compile(
+        r"\b(?:order history|order by|orders|bookings|payments|posts|shared|move up|move down)\b",
+        re.IGNORECASE,
+    )
+    _MESSENGER_MAIL_TERMINAL_RE = re.compile(
+        r"whatsapp|telegram|signal|slack|discord|teams|messenger|outlook|thunderbird|"
+        r"cmd(?:\.exe)?$|powershell|pwsh|windowsterminal|wt(?:\.exe)?$|code(?:\.exe)?$",
+        re.IGNORECASE,
+    )
 
     # Keywords triggering Tier 2 (Mandatory Human Gate)
     TIER_2_KEYWORDS: List[str] = [
@@ -79,6 +109,13 @@ class ActionFirewall:
                 )
                 return RiskTier.TIER_3_FORBIDDEN, reason
 
+        # 1b. External OpenCode CLI delegation always requires explicit user permission
+        if str(action_type or "").lower().strip() in ("delegate_to_opencode", "opencode", "opencode_exec"):
+            return (
+                RiskTier.TIER_2_CRITICAL,
+                "Delegating autonomous coding to external OpenCode CLI requires explicit user permission.",
+            )
+
         # 2. Check for File Path Mutations Outside WORKSPACE_DIR
         file_path_str = details.get("file_path") or details.get("path")
         if file_path_str:
@@ -100,9 +137,23 @@ class ActionFirewall:
             except Exception:
                 pass
 
-        # 3. Check for Sensitive UI Control Keywords (Delete, Send, Pay, etc.)
+        # 2b. Context-aware submit gate (OpenSky cost.js): Enter/Ctrl+Enter inside Chat, Mail, or Terminal
+        fg_exe = str(details.get("foreground_exe") or "").strip().lower()
+        key_val = str(details.get("key") or "").strip().lower()
+        hk_list = [str(k).lower() for k in (details.get("keys") or [])]
+        if fg_exe and cls._MESSENGER_MAIL_TERMINAL_RE.search(fg_exe):
+            if (action_type == "press_key" and key_val in ("enter", "return")) or (
+                action_type == "hotkey" and hk_list in (["ctrl", "enter"], ["ctrl", "return"], ["shift", "enter"])
+            ):
+                return (
+                    RiskTier.TIER_2_CRITICAL,
+                    f"Submitting input via {key_val or '+'.join(hk_list)} inside '{fg_exe}' requires explicit confirmation.",
+                )
+
+        # 3. Check for Sensitive UI Control Keywords (Delete, Send, Pay, etc.), ignoring benign nav nouns
+        filtered_text = cls._HARMLESS_UI_WORDS.sub(" ", combined_text)
         for kw in cls.TIER_2_KEYWORDS:
-            if re.search(r"\b" + re.escape(kw) + r"\b", combined_text):
+            if re.search(r"\b" + re.escape(kw) + r"\b", filtered_text):
                 reason = f"Action targets critical keyword: '{kw}'"
                 logger.warning("TIER 2 GATE TRIGGERED: %s", reason)
                 return RiskTier.TIER_2_CRITICAL, reason

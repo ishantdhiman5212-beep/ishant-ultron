@@ -1637,18 +1637,23 @@ class UltronVoiceTTS:
             pitch = emo_voice.get("pitch", prof.get("pitch", self.pitch_mod))
             volume = emo_voice.get("volume", prof.get("volume", "+0%"))
             communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch, volume=volume)
-            mp3_buffer = io.BytesIO()
-            gen = communicate.stream()
-            try:
-                async for chunk in gen:
-                    if chunk["type"] == "audio":
-                        mp3_buffer.write(chunk["data"])
-            finally:
+            async def _collect() -> bytes:
+                mp3_buffer = io.BytesIO()
+                gen = communicate.stream()
                 try:
-                    await gen.aclose()
-                except Exception:
-                    pass
-            return mp3_buffer.getvalue()
+                    async for chunk in gen:
+                        if sys.is_finalizing():
+                            break
+                        if chunk["type"] == "audio":
+                            mp3_buffer.write(chunk["data"])
+                finally:
+                    try:
+                        await gen.aclose()
+                    except Exception:
+                        pass
+                return mp3_buffer.getvalue()
+
+            return await asyncio.wait_for(_collect(), timeout=8.0)
         except Exception as exc:
             if not sys.is_finalizing() and "interpreter shutdown" not in str(exc).lower():
                 logger.error("EdgeTTS stream error: %s", exc)

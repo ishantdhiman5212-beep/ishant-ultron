@@ -290,6 +290,7 @@ class HydraModelArbitrator:
         system_prompt: str,
         json_mode: bool = False,
         max_tokens: int = 300,
+        temperature: Optional[float] = None,
     ) -> str:
         client = self._get_groq_client(slot.api_key)
         candidates = []
@@ -298,6 +299,7 @@ class HydraModelArbitrator:
                 candidates.append(m)
         last_exc: Optional[Exception] = None
         eff_max_tokens = max(380, min(480, int(max_tokens))) if json_mode else int(max_tokens)
+        eff_temp = float(temperature) if temperature is not None else (0.1 if json_mode else 0.65)
         for model_name in candidates:
             kwargs: Dict[str, Any] = {
                 "model": model_name,
@@ -305,7 +307,7 @@ class HydraModelArbitrator:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt},
                 ],
-                "temperature": 0.1 if json_mode else 0.65,
+                "temperature": eff_temp,
                 "max_tokens": eff_max_tokens,
             }
             if json_mode:
@@ -351,6 +353,9 @@ class HydraModelArbitrator:
         image_bytes: Optional[bytes] = None,
         image_mime: str = "image/webp",
         json_mode: bool = False,
+        max_tokens: Optional[int] = None,
+        disable_thinking: bool = False,
+        temperature: Optional[float] = None,
     ) -> str:
         from google.genai import types
 
@@ -363,12 +368,16 @@ class HydraModelArbitrator:
             mime = "image/webp" if str(image_path).lower().endswith(".webp") else "image/png"
             contents.append(types.Part.from_bytes(data=raw_bytes, mime_type=mime))
 
+        eff_tokens = int(max_tokens) if max_tokens is not None else (300 if json_mode else 512)
+        eff_temp = float(temperature) if temperature is not None else (0.1 if json_mode else 0.7)
         cfg_kwargs: Dict[str, Any] = {
             "system_instruction": system_prompt,
-            "temperature": 0.1 if json_mode else 0.7,
-            "max_output_tokens": 300 if json_mode else 512,
+            "temperature": eff_temp,
+            "max_output_tokens": eff_tokens,
             "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
         }
+        if disable_thinking and hasattr(types, "ThinkingConfig"):
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
         if json_mode:
             cfg_kwargs["response_mime_type"] = "application/json"
 
@@ -485,6 +494,8 @@ class HydraModelArbitrator:
         prefer_provider: Optional[str] = None,
         force_offline: bool = False,
         refine_persona: bool = True,
+        disable_thinking: bool = False,
+        temperature: Optional[float] = None,
     ) -> BrainResponse:
         """
         Executes Hydra 3-Brain routing with persistent HTTP/2 pooling, automatic dual-key
@@ -525,29 +536,29 @@ class HydraModelArbitrator:
                     t0 = time.perf_counter_ns()
                     try:
                         if provider == "groq":
-                            raw_text = self._call_groq(
-                                slot, prompt, sys_prompt, json_mode=json_mode, max_tokens=eff_max_tokens
-                            )
+                            groq_kw: Dict[str, Any] = {
+                                "json_mode": json_mode,
+                                "max_tokens": eff_max_tokens,
+                            }
+                            if temperature is not None:
+                                groq_kw["temperature"] = temperature
+                            raw_text = self._call_groq(slot, prompt, sys_prompt, **groq_kw)
                             model_name = settings.GROQ_MODEL
                         else:
+                            gem_kw: Dict[str, Any] = {
+                                "image_path": image_path,
+                                "json_mode": json_mode,
+                            }
                             if image_bytes:
-                                raw_text = self._call_gemini(
-                                    slot,
-                                    prompt,
-                                    sys_prompt,
-                                    image_path=image_path,
-                                    image_bytes=image_bytes,
-                                    image_mime=image_mime,
-                                    json_mode=json_mode,
-                                )
-                            else:
-                                raw_text = self._call_gemini(
-                                    slot,
-                                    prompt,
-                                    sys_prompt,
-                                    image_path=image_path,
-                                    json_mode=json_mode,
-                                )
+                                gem_kw["image_bytes"] = image_bytes
+                                gem_kw["image_mime"] = image_mime
+                            if max_tokens != 300:
+                                gem_kw["max_tokens"] = eff_max_tokens
+                            if disable_thinking:
+                                gem_kw["disable_thinking"] = disable_thinking
+                            if temperature is not None:
+                                gem_kw["temperature"] = temperature
+                            raw_text = self._call_gemini(slot, prompt, sys_prompt, **gem_kw)
                             model_name = settings.GEMINI_MODEL
 
                         latency_ms = (time.perf_counter_ns() - t0) / 1_000_000.0

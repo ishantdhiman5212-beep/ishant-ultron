@@ -8,6 +8,7 @@ badges, and emits live overlay targets to the SoM overlay HUD.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -174,7 +175,7 @@ def nms_fuse_boxes(
                 mark_id=idx,
                 rect=(x, y, w, h),
                 center=(x + w // 2, y + h // 2),
-                label=k["label"],
+                label=sanitize_control_label(k["label"]),
                 source=k["source"],
                 confidence=round(float(k["score"]), 3),
                 control_type=str(k.get("control_type", "")),
@@ -183,11 +184,116 @@ def nms_fuse_boxes(
     return marks
 
 
+_SENSITIVE_LABEL_RE = re.compile(
+    r"(?:\b(?:sk-|gh[pousr]_|xox[baprs]-|bearer\b|otp\b|password|passcode|secret|token|api[ _-]?key|verification code)\b|[\x00-\x1f\x7f])",
+    re.IGNORECASE,
+)
+_NUMBER_WORDS: Dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+}
+for _t_val, _t_word in ((20, "twenty"), (30, "thirty"), (40, "forty")):
+    _NUMBER_WORDS[_t_word] = _t_val
+    for _o_val in range(1, 10):
+        _o_word = next(k for k, v in _NUMBER_WORDS.items() if v == _o_val)
+        _NUMBER_WORDS[f"{_t_word} {_o_word}"] = _t_val + _o_val
+
+
+def sanitize_control_label(name: str, max_len: int = 96) -> str:
+    """Strips control chars and rejects token/password/OTP strings from exposed UIA/OCR names."""
+    raw = " ".join(str(name or "").split())
+    if not raw or len(raw) > max_len or _SENSITIVE_LABEL_RE.search(raw):
+        return ""
+    return raw
+
+
+def compute_non_obscuring_badge_positions(
+    marks: List[SoMMark],
+    screen_size: Optional[Tuple[int, int]] = None,
+    limit: int = 48,
+) -> Dict[int, Tuple[int, int]]:
+    """
+    Places `[1]..[N]` badges cleanly *beside* controls (OpenSky `numbers.js` layout):
+    Tries Left, Right, Bottom, Top anchor points outside all sibling rectangles and spaced >=32px
+    from placed badges; falls back to top-left corner when tightly packed.
+    """
+    sw, sh = screen_size if screen_size is not None else win32_input.get_screen_size()
+    half = 14
+    ordered = sorted(marks, key=lambda m: (m.rect[1], m.rect[0]))[:limit]
+    rects = [(m.rect[0], m.rect[1], m.rect[0] + m.rect[2], m.rect[1] + m.rect[3]) for m in ordered]
+    placed_pts: List[Tuple[int, int]] = []
+    positions: Dict[int, Tuple[int, int]] = {}
+
+    def _crowded(px: int, py: int) -> bool:
+        return any(abs(ex - px) < 33 and abs(ey - py) < 32 for ex, ey in placed_pts)
+
+    def _free(px: float, py: float) -> bool:
+        ix, iy = int(round(px)), int(round(py))
+        if ix < half + 2 or iy < half + 2 or ix > sw - half - 2 or iy > sh - half - 2:
+            return False
+        if _crowded(ix, iy):
+            return False
+        return not any((ix + half > rx1 and ix - half < rx2 and iy + half > ry1 and iy - half < ry2) for rx1, ry1, rx2, ry2 in rects)
+
+    for m, (x1, y1, x2, y2) in zip(ordered, rects):
+        mid_y = 0.5 * (y1 + y2)
+        mid_x = 0.5 * (x1 + x2)
+        cands = (
+            (x1 - half - 5, mid_y),
+            (x2 + half + 5, mid_y),
+            (mid_x, y2 + half + 3),
+            (mid_x, y1 - half - 3),
+        )
+        chosen = next(((int(round(px)), int(round(py))) for px, py in cands if _free(px, py)), None)
+        if chosen is None:
+            fb_x = max(half + 2, min(sw - half - 2, x1))
+            fb_y = max(half + 2, min(sh - half - 2, y1))
+            if _crowded(fb_x, fb_y):
+                continue
+            chosen = (fb_x, fb_y)
+        placed_pts.append(chosen)
+        positions[m.mark_id] = chosen
+    return positions
+
+
+def parse_number_command(text: str, numbers_active: bool = False) -> Optional[Dict[str, Any]]:
+    """
+    Zero-API parser for OpenSky-style screen number commands:
+    - 'show numbers' / 'show the numbers' / 'number screen' / 'label screen' -> action='show'
+    - 'hide numbers' / 'hide the numbers' / 'clear numbers' -> action='hide'
+    - 'click 14' / 'click number fourteen' / 'double click 5' / 'right click 3' -> action='click', num=N
+    """
+    low = " ".join((text or "").strip().lower().rstrip(".!?,").split())
+    if not low:
+        return None
+    if re.fullmatch(r"(?:show|display)\s+(?:the\s+)?(?:numbers|labels)|(?:number|label)\s+(?:the\s+)?screen", low):
+        return {"action": "show"}
+    if re.fullmatch(r"(?:hide|clear|close|remove)\s+(?:the\s+)?(?:numbers|labels)", low):
+        return {"action": "hide"}
+    m = re.fullmatch(r"(?:(double|right)\s+)?click\s+(?:number\s+|label\s+|#)?([a-z0-9 -]{1,24})", low)
+    if m:
+        mod = (m.group(1) or "").strip()
+        raw_val = m.group(2).replace("-", " ").strip()
+        num = int(raw_val) if re.fullmatch(r"[1-9]\d?", raw_val) else _NUMBER_WORDS.get(raw_val, 0)
+        if 1 <= num <= 48:
+            return {"action": "click", "num": num, "double": mod == "double", "button": "right" if mod == "right" else "left"}
+        if numbers_active or re.match(r"^(?:number\b|\d)", low):
+            return {"action": "invalid", "raw": raw_val}
+    if numbers_active and re.fullmatch(r"[1-9]\d?", low):
+        n = int(low)
+        if 1 <= n <= 48:
+            return {"action": "click", "num": n, "double": False, "button": "left"}
+    return None
+
+
 class VisionSoMEngine:
     """High-speed screen capture, OCR + UIA NMS fusion, and Set-of-Marks actuation."""
 
     OCR_IDLE_EVICT_SEC: float = 180.0
     OCR_IDLE_EVICT_GAME_SEC: float = 30.0
+    NUMBERS_TTL_SEC: float = 20.0
 
     def __init__(self) -> None:
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="UltronSoM")
@@ -196,6 +302,12 @@ class VisionSoMEngine:
         self._ocr_attempted = False
         self._last_ocr_use_ts: float = 0.0
         self._last_marks: Dict[int, SoMMark] = {}
+        self._numbers_hwnd: int = 0
+        self._numbers_expires_at: float = 0.0
+
+    @property
+    def numbers_active(self) -> bool:
+        return bool(self._last_marks) and (time.monotonic() < self._numbers_expires_at)
 
     def evict_idle_ocr(self, idle_sec: Optional[float] = None) -> bool:
         """Evicts RapidOCR from System RAM after inactivity (180s desktop, 30s fullscreen game)."""
@@ -362,11 +474,18 @@ class VisionSoMEngine:
         self._last_marks = {m.mark_id: m for m in marks}
         state_store.update_desktop(last_som_count=len(marks))
         if emit_overlay:
+            badge_pos = compute_non_obscuring_badge_positions(marks)
             event_bus.publish(
                 "ui/som_marks",
                 {
                     "marks": [
-                        {"id": m.mark_id, "rect": m.rect, "label": m.label, "source": m.source}
+                        {
+                            "id": m.mark_id,
+                            "rect": m.rect,
+                            "label": m.label,
+                            "source": m.source,
+                            "badge_pos": badge_pos.get(m.mark_id),
+                        }
                         for m in marks
                     ]
                 },
@@ -374,8 +493,92 @@ class VisionSoMEngine:
             )
         return marks
 
+    def show_numbers(self, monitor_index: int = 1) -> Dict[str, Any]:
+        """Captures UIA + OCR targets, places non-obscuring badges `[1..48]`, and shows HUD overlay for 20s."""
+        fg = win32_input.get_foreground_info()
+        hwnd = int(fg.get("hwnd") or 0)
+        marks = self.ground_screen(monitor_index=monitor_index, emit_overlay=False)
+        if not marks:
+            self.hide_numbers()
+            return {"success": False, "count": 0, "message": "No interactive controls found on the active screen."}
+
+        badge_pos = compute_non_obscuring_badge_positions(marks, limit=48)
+        visible_marks = [m for m in marks if m.mark_id in badge_pos]
+        self._last_marks = {m.mark_id: m for m in visible_marks}
+        self._numbers_hwnd = hwnd
+        self._numbers_expires_at = time.monotonic() + self.NUMBERS_TTL_SEC
+
+        event_bus.publish(
+            "ui/som_marks",
+            {
+                "ttl_ms": int(self.NUMBERS_TTL_SEC * 1000),
+                "marks": [
+                    {
+                        "id": m.mark_id,
+                        "rect": m.rect,
+                        "label": m.label,
+                        "source": m.source,
+                        "badge_pos": badge_pos[m.mark_id],
+                    }
+                    for m in visible_marks
+                ],
+            },
+            source="vision_som",
+        )
+        return {
+            "success": True,
+            "count": len(visible_marks),
+            "hwnd": hwnd,
+            "message": f"Numbered {len(visible_marks)} controls. Say 'click <number>' or 'hide numbers'.",
+        }
+
+    def hide_numbers(self) -> Dict[str, Any]:
+        """Clears active numbered overlay badges immediately."""
+        self._numbers_expires_at = 0.0
+        self._numbers_hwnd = 0
+        event_bus.publish("ui/som_marks", {"marks": [], "ttl_ms": 500}, source="vision_som")
+        return {"success": True, "message": "Numbers hidden."}
+
+    def click_numbered_control(
+        self,
+        num: int,
+        *,
+        button: str = "left",
+        double: bool = False,
+    ) -> Dict[str, Any]:
+        """Clicks numbered badge `[num]` if active, unexpired, and still in the same foreground window."""
+        if not self.numbers_active:
+            self.hide_numbers()
+            return {"success": False, "message": "No active number map (expired). Say 'show numbers' first."}
+        mark = self._last_marks.get(int(num))
+        if mark is None:
+            self.hide_numbers()
+            return {"success": False, "message": f"No control numbered {num}. Say 'show numbers' to refresh."}
+        if self._numbers_hwnd:
+            from automation.input_stability_guard import input_stability_guard
+
+            settled = input_stability_guard.await_settled_foreground(expected_hwnd=self._numbers_hwnd, timeout_ms=140)
+            if settled and settled != self._numbers_hwnd:
+                self.hide_numbers()
+                return {"success": False, "message": "Window changed before clicking. Numbers cleared."}
+        cx, cy = mark.center
+        ok = win32_input.borrow_pointer_and_click(
+            cx,
+            cy,
+            button=button,
+            double=double,
+            expected_hwnd=self._numbers_hwnd or None,
+        )
+        self.hide_numbers()
+        return {
+            "success": ok,
+            "target": mark.label or f"#{num}",
+            "coords": (cx, cy),
+            "message": f"Clicked #{num} ({mark.label or 'control'}) at ({cx}, {cy})." if ok else f"Paused click on #{num}.",
+        }
+
     def click_mark(self, mark_id: int) -> Dict[str, Any]:
-        """Clicks the center of numbered Set-of-Marks `[mark_id]` via Win32 ballistic `SendInput`."""
+        """Clicks the center of numbered Set-of-Marks `[mark_id]` via pointer-borrowing Win32 `SendInput`."""
         mark = self._last_marks.get(mark_id)
         if mark is None:
             scene = state_store.live_screen_scene
@@ -387,8 +590,93 @@ class VisionSoMEngine:
         if mark is None:
             return {"success": False, "message": f"SoM mark [{mark_id}] not found"}
         cx, cy = mark.center
-        ok = win32_input.ballistic_move_and_click(cx, cy, duration_ms=90)
+        ok = win32_input.borrow_pointer_and_click(cx, cy, duration_ms=90)
         return {"success": ok, "message": f"Clicked SoM [{mark_id}] '{mark.label}' at ({cx}, {cy})"}
+
+    def highlight_target(self, target_label: str, ttl_ms: int = 5000) -> Dict[str, Any]:
+        """Highlights a named UI control visually via SoM overlay without clicking it (`point to` / `highlight`)."""
+        q = (target_label or "").strip()
+        if not q:
+            return {"success": False, "message": "Missing target name to highlight."}
+        marks = self.ground_screen(emit_overlay=False)
+        idx_map = {m.label.strip().lower(): m for m in marks if m.label.strip()}
+        matched = self._match_label_in_index(q, {k: m.center for k, m in idx_map.items()}, min_score=74.0)
+        if matched is None:
+            return {"success": False, "message": f"Could not locate '{q}' visually on the active screen."}
+        lbl, _pt = matched
+        m = idx_map[lbl]
+        badge_pos = compute_non_obscuring_badge_positions([m])
+        event_bus.publish(
+            "ui/som_marks",
+            {
+                "ttl_ms": int(ttl_ms),
+                "marks": [
+                    {
+                        "id": 0,
+                        "tag": m.label[:28] or q[:28],
+                        "rect": m.rect,
+                        "label": m.label,
+                        "source": m.source,
+                        "badge_pos": badge_pos.get(m.mark_id),
+                    }
+                ],
+            },
+            source="vision_som",
+        )
+        return {
+            "success": True,
+            "target": m.label,
+            "rect": m.rect,
+            "coords": m.center,
+            "message": f"Highlighted '{m.label}' at {m.center}, Ishu.",
+        }
+
+    @staticmethod
+    def copy_screenshot_to_clipboard(
+        region: Optional[Tuple[int, int, int, int]] = None,
+        frame_bgr: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
+        """Captures full primary display or `(x, y, w, h)` region directly onto Windows Clipboard (`CF_DIB`)."""
+        import struct
+
+        try:
+            if frame_bgr is not None and frame_bgr.size > 0:
+                img = frame_bgr[:, :, :3]
+                if region and len(region) == 4 and region[2] > 0 and region[3] > 0:
+                    rx, ry, rw, rh = max(0, int(region[0])), max(0, int(region[1])), int(region[2]), int(region[3])
+                    img = img[ry : ry + rh, rx : rx + rw]
+            else:
+                sct_cls = getattr(mss, "MSS", None) or mss.mss
+                with sct_cls() as sct:
+                    if region and len(region) == 4 and region[2] > 0 and region[3] > 0:
+                        box = {"left": int(region[0]), "top": int(region[1]), "width": int(region[2]), "height": int(region[3])}
+                    else:
+                        box = sct.monitors[1]
+                    shot = sct.grab(box)
+                    img = np.frombuffer(shot.bgra, dtype=np.uint8).reshape((shot.height, shot.width, 4))[:, :, :3]
+
+            h, w = int(img.shape[0]), int(img.shape[1])
+            if w <= 0 or h <= 0:
+                return {"success": False, "error": "EMPTY_REGION", "message": "Empty screenshot region."}
+
+            bgr = np.ascontiguousarray(np.flipud(img))
+            row_bytes = ((w * 3 + 3) // 4) * 4
+            if row_bytes != w * 3:
+                padded = np.zeros((h, row_bytes), dtype=np.uint8)
+                padded[:, : w * 3] = bgr.reshape((h, w * 3))
+                pixel_bytes = padded.tobytes()
+            else:
+                pixel_bytes = bgr.tobytes()
+            header = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(pixel_bytes), 0, 0, 0, 0)
+            ok = win32_input.set_clipboard_dib(header + pixel_bytes)
+            return {
+                "success": ok,
+                "width": w,
+                "height": h,
+                "message": f"Copied {w}x{h} screenshot to clipboard, Ishu." if ok else "Failed copying screenshot to clipboard.",
+            }
+        except Exception as exc:
+            return {"success": False, "error": "CAPTURE_UNAVAILABLE", "message": f"Screen capture unavailable ({exc})."}
 
     @staticmethod
     def _match_label_in_index(

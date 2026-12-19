@@ -83,7 +83,12 @@ class SwarmCoordinator:
     """Partitions compound multi-domain goals into parallel Wave-0 / Wave-1 sub-agents."""
 
     _CODE_RE = re.compile(r"\b(?:python|script|code|fix|debug|pytest|module|function)\b", re.I)
-    _3D_RE = re.compile(r"\b(?:blender|3d\s+model|mesh|sculpt|render|cad)\b", re.I)
+    _3D_RE = re.compile(
+        r"\b(?:blender|3d(?:\s+(?:model|asset|mesh|object|scene))?|mesh|sculpt|render|cad)\b"
+        r"|\b(?:create|make|build|generate|design|model|sculpt|craft|render|spawn)\b"
+        r"[\w\s,'-]{0,48}?(?:\b3d\b|\b(?:in|with|using|inside)\s+blender\b)",
+        re.I,
+    )
     _SCRIBE_RE = re.compile(r"\b(?:write\s+on\s+screen|draft|word|excel|powerpoint|pptx|outlook|document|summary|report)\b", re.I)
     _EXPLORE_RE = re.compile(r"\b(?:search|find|inspect|read|scan|telemetry|check|research|analyze|look\s+up)\b", re.I)
 
@@ -100,7 +105,10 @@ class SwarmCoordinator:
             specs.append(SwarmTaskSpec(role=SwarmRole.EXPLORER, goal=clean, wave=0, critical=False))
         w1 = 1 if specs else 0
         if has_code:
-            specs.append(SwarmTaskSpec(role=SwarmRole.CODER, goal=clean, wave=w1, critical=True))
+            coder_args: Dict[str, Any] = {}
+            if re.search(r"\bopen\s*code\b", clean, re.IGNORECASE):
+                coder_args = {"use_opencode": True, "require_permission": True}
+            specs.append(SwarmTaskSpec(role=SwarmRole.CODER, goal=clean, wave=w1, critical=True, args=coder_args))
         if has_3d:
             specs.append(SwarmTaskSpec(role=SwarmRole.ARCHITECT_3D, goal=clean, wave=w1, critical=True))
         if has_scribe:
@@ -159,6 +167,32 @@ class SwarmCoordinator:
                     )
                 if use_opencode:
                     from agent.opencode_bridge import opencode_bridge
+
+                    require_perm = bool((spec.args or {}).get("require_permission", False))
+                    is_approved = bool((spec.args or {}).get("approved", False)) or opencode_bridge.consume_permission(spec.goal)
+                    if require_perm and not is_approved:
+                        from core.state_store import state_store
+
+                        state_store.update_brain(
+                            pending_opencode_request={
+                                "prompt": spec.goal,
+                                "cwd": str((spec.args or {}).get("cwd") or ""),
+                                "files": list((spec.args or {}).get("files") or []),
+                                "created_at": time.time(),
+                            }
+                        )
+                        msg = (
+                            f"Ishu, permission is required before running OpenCode for '{spec.goal[:90]}'. "
+                            "Say 'yes' or 'allow OpenCode' to proceed."
+                        )
+                        return SwarmAgentResult(
+                            role=spec.role,
+                            success=False,
+                            output=msg,
+                            artifacts={"requires_confirmation": True},
+                            duration_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 2),
+                            error="OPENCODE_PERMISSION_REQUIRED",
+                        )
 
                     disc = blackboard.get("discovery", {})
                     oc_prompt = spec.goal + (f"\n[Discovery Context]: {disc}" if disc else "")

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -44,6 +45,36 @@ class BrowserCDPController:
                 return [t for t in data if t.get("type") == "page"]
         except Exception:
             return []
+
+    def _get_active_tab(self) -> Optional[Dict[str, Any]]:
+        """Resolves currently visible/focused page tab rather than blindly picking tabs[0]."""
+        tabs = [t for t in self.list_tabs() if t.get("webSocketDebuggerUrl")]
+        if not tabs:
+            return None
+        for tab in tabs:
+            try:
+                if bool(self._eval_ws(tab["webSocketDebuggerUrl"], "document.visibilityState === 'visible' && !document.hidden")):
+                    return tab
+            except Exception:
+                continue
+        return tabs[0]
+
+    def switch_tab(self, query: str) -> Dict[str, Any]:
+        """Activates an open Chrome/Edge tab matching title or URL substring via CDP."""
+        q = (query or "").strip().lower()
+        if not q or not self.is_cdp_available():
+            return {"success": False, "message": "CDP unavailable or empty tab query."}
+        for tab in self.list_tabs():
+            blob = f"{tab.get('title', '')} {tab.get('url', '')}".lower()
+            if q in blob and tab.get("id"):
+                try:
+                    req = urllib.request.Request(f"{self.base_url}/json/activate/{tab['id']}", method="GET")
+                    with urllib.request.urlopen(req, timeout=1.5):
+                        self._ensure_browser_foreground(timeout_sec=1.5)
+                        return {"success": True, "mode": "cdp", "title": tab.get("title", ""), "url": tab.get("url", ""), "message": f"Switched to tab '{tab.get('title', q)}'"}
+                except Exception as exc:
+                    return {"success": False, "message": f"CDP switch_tab error: {exc}"}
+        return {"success": False, "message": f"No open tab matched '{query}'."}
 
     def _eval_ws(self, ws_url: str, expression: str) -> Any:
         import websockets.sync.client as ws_sync
@@ -217,17 +248,18 @@ class BrowserCDPController:
         return {"success": ok, "mode": "fallback_scancode", "message": f"Tab action {act}"}
 
     def read_active_page(self, max_chars: int = 2500) -> Dict[str, Any]:
-        """Reads active browser tab URL, title, visible text summary, and interactive inputs via CDP or foreground fallback."""
+        """Reads active browser tab URL, title, visible text summary, inputs, and interactive actions via CDP."""
         if self.is_cdp_available():
-            tabs = self.list_tabs()
-            if tabs and tabs[0].get("webSocketDebuggerUrl"):
-                ws_url = tabs[0]["webSocketDebuggerUrl"]
+            tab = self._get_active_tab()
+            if tab and tab.get("webSocketDebuggerUrl"):
+                ws_url = tab["webSocketDebuggerUrl"]
                 js = (
                     "(() => ({"
                     "url: location.href, "
                     "title: document.title, "
                     "text: (document.body ? document.body.innerText : '').slice(0, " + str(int(max_chars)) + "), "
-                    "inputs: Array.from(document.querySelectorAll('input,textarea,[contenteditable=true]')).slice(0,12).map(e => (e.placeholder || e.ariaLabel || e.name || e.tagName)).filter(Boolean)"
+                    "inputs: Array.from(document.querySelectorAll('input,textarea,select,[contenteditable=true]')).slice(0,15).map(e => (e.placeholder || e.ariaLabel || e.name || e.id || e.tagName)).filter(Boolean), "
+                    "actions: Array.from(document.querySelectorAll('a,button,[role=button],[role=tab],[role=menuitem]')).slice(0,25).map(e => (e.innerText || e.ariaLabel || e.title || '').trim()).filter(s => s && s.length <= 60)"
                     "}))()"
                 )
                 try:
@@ -245,37 +277,98 @@ class BrowserCDPController:
             "url": snap.desktop.active_browser_url or "",
             "text": "",
             "inputs": [],
+            "actions": [],
         }
 
-    def dom_interact(self, action: str = "click", target: str = "", text: str = "") -> Dict[str, Any]:
+    def dom_interact(
+        self,
+        action: str = "click",
+        target: str = "",
+        text: str = "",
+        *,
+        submit: bool = False,
+        timeout_sec: float = 5.0,
+    ) -> Dict[str, Any]:
         act = (action or "click").strip().lower()
         if self.is_cdp_available():
-            tabs = self.list_tabs()
-            if tabs and tabs[0].get("webSocketDebuggerUrl"):
+            tab = self._get_active_tab()
+            if tab and tab.get("webSocketDebuggerUrl"):
+                ws_url = tab["webSocketDebuggerUrl"]
                 safe_target = json.dumps((target or "").lower())
+                if act == "scroll":
+                    dy = 550 if (target or "down").lower() not in ("up", "top") else -550
+                    if (target or "").lower() == "top":
+                        js = "(() => { window.scrollTo({top: 0, behavior: 'smooth'}); return true; })()"
+                    elif (target or "").lower() == "bottom":
+                        js = "(() => { window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'}); return true; })()"
+                    else:
+                        js = f"(() => {{ window.scrollBy({{top: {dy}, behavior: 'smooth'}}); return true; }})()"
+                    try:
+                        ok = bool(self._eval_ws(ws_url, js))
+                        return {"success": ok, "mode": "cdp", "message": f"DOM scroll '{target or 'down'}'"}
+                    except Exception:
+                        pass
+
+                if act == "select" and (text or target):
+                    safe_val = json.dumps((text or target).lower())
+                    js = (
+                        "(() => { const q = " + safe_target + "; const val = " + safe_val + "; "
+                        "const sels = Array.from(document.querySelectorAll('select')); "
+                        "const sel = (q && sels.find(s => ((s.ariaLabel||s.name||s.id||'').toLowerCase().includes(q)))) || sels[0]; "
+                        "if (!sel) return false; "
+                        "const opt = Array.from(sel.options).find(o => o.text.toLowerCase().includes(val) || o.value.toLowerCase().includes(val)); "
+                        "if (!opt) return false; sel.value = opt.value; sel.dispatchEvent(new Event('change', {bubbles:true})); return true; })()"
+                    )
+                    try:
+                        ok = bool(self._eval_ws(ws_url, js))
+                        return {"success": ok, "mode": "cdp", "message": f"DOM select '{text or target}': {ok}"}
+                    except Exception:
+                        pass
+
+                if act == "wait_for" and target:
+                    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+                    while time.monotonic() < deadline:
+                        try:
+                            found = bool(
+                                self._eval_ws(
+                                    ws_url,
+                                    "(() => { const q = " + safe_target + "; return (document.body?.innerText || '').toLowerCase().includes(q) || !!Array.from(document.querySelectorAll('a,button,input,textarea,[role=button]')).find(e => (e.innerText||e.ariaLabel||e.placeholder||'').toLowerCase().includes(q)); })()",
+                                )
+                            )
+                            if found:
+                                return {"success": True, "mode": "cdp", "message": f"DOM target '{target}' appeared."}
+                        except Exception:
+                            pass
+                        time.sleep(0.2)
+                    return {"success": False, "mode": "cdp", "message": f"Timed out waiting for '{target}' in DOM."}
+
                 if act == "type" and text:
                     safe_text = json.dumps(str(text))
+                    sub_js = "el.form ? el.form.requestSubmit() : el.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));" if submit else ""
                     js = (
                         "(() => { const q = " + safe_target + "; const txt = " + safe_text + "; "
                         "let el = q ? Array.from(document.querySelectorAll('input,textarea,[contenteditable=true]')).find(e => ((e.placeholder||e.ariaLabel||e.name||e.id||'').toLowerCase().includes(q))) : document.activeElement; "
-                        "if (!el) return false; el.focus(); "
-                        "if (el.isContentEditable) { el.innerText = txt; } else { el.value = txt; } "
+                        "if (!el) return false; el.scrollIntoView({block:'center', inline:'nearest'}); el.focus(); "
+                        "if (el.isContentEditable) { el.innerText = txt; } "
+                        "else { const proto = el.tagName==='TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (setter) setter.call(el, txt); else el.value = txt; } "
                         "el.dispatchEvent(new Event('input', {bubbles:true})); "
-                        "el.dispatchEvent(new Event('change', {bubbles:true})); return true; })()"
+                        "el.dispatchEvent(new Event('change', {bubbles:true})); " + sub_js + " return true; })()"
                     )
                     try:
-                        typed = bool(self._eval_ws(tabs[0]["webSocketDebuggerUrl"], js))
+                        typed = bool(self._eval_ws(ws_url, js))
                         return {"success": typed, "mode": "cdp", "message": f"DOM type '{target}': {typed}"}
                     except Exception:
                         pass
+
                 js = (
                     "(() => { const q = " + safe_target + "; "
-                    "const els = Array.from(document.querySelectorAll('a,button,input,[role=button]')); "
-                    "const hit = els.find(e => (e.innerText || e.ariaLabel || e.placeholder || '').toLowerCase().includes(q)); "
-                    "if (hit) { hit.click(); return true; } return false; })()"
+                    "const els = Array.from(document.querySelectorAll('a,button,input,[role=button],[role=tab],[role=menuitem],[role=checkbox]')); "
+                    "const score = (e) => { const t = (e.innerText || e.ariaLabel || e.title || e.placeholder || e.value || '').trim().toLowerCase(); if (!t) return 0; if (t === q) return 3; if (t.startsWith(q)) return 2; if (t.includes(q)) return 1; return 0; }; "
+                    "let best = null, bestS = 0; for (const el of els) { const s = score(el); if (s > bestS) { bestS = s; best = el; } } "
+                    "if (best) { best.scrollIntoView({block:'center', inline:'nearest'}); best.click(); return true; } return false; })()"
                 )
                 try:
-                    clicked = bool(self._eval_ws(tabs[0]["webSocketDebuggerUrl"], js))
+                    clicked = bool(self._eval_ws(ws_url, js))
                     return {"success": clicked, "mode": "cdp", "message": f"DOM {act} '{target}': {clicked}"}
                 except Exception:
                     pass

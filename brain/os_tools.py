@@ -315,6 +315,8 @@ def tool_uia_act(args: Dict[str, Any]) -> Dict[str, Any]:
     text = str(args.get("text", "") or "")
     if not target:
         return {"success": False, "message": "Missing target label for uia_act."}
+    if action in ("toggle", "expand", "collapse", "select", "set_value"):
+        return win_uia.click_or_type(action=action, target=target, text=text)
     if action == "type" and text:
         res = vision_som.click_and_write_live_target(target, text)
     else:
@@ -330,13 +332,24 @@ def tool_app_launch(args: Dict[str, Any]) -> Dict[str, Any]:
     app_name = str(args.get("app_name", "") or args.get("target", "") or "").strip()
     if not app_name:
         return {"success": False, "message": "Missing app_name."}
-    return app_indexer.launch_or_focus(app_name)
+    return app_indexer.launch_or_focus(
+        app_name,
+        wait_for_window=bool(args.get("wait_for_window", False)),
+        timeout_sec=float(args.get("timeout_sec", 3.0) or 3.0),
+    )
 
 
 def tool_window_manage(args: Dict[str, Any]) -> Dict[str, Any]:
     from automation.os_controls import os_controls
 
-    return os_controls.manage_window(str(args.get("action", "minimize") or "minimize"))
+    act = str(args.get("action", "minimize") or "minimize").strip().lower()
+    if act == "list":
+        wins = os_controls.list_open_windows(limit=int(args.get("limit", 25) or 25))
+        summary = ", ".join(f"{w['exe']} ({w['title'][:30]})" for w in wins[:10])
+        return {"success": True, "count": len(wins), "windows": wins, "message": f"{len(wins)} open windows: {summary}"}
+    if act in ("tile", "side_by_side"):
+        return os_controls.tile_windows_side_by_side(str(args.get("left_app", "")), str(args.get("right_app", "")))
+    return os_controls.manage_window(act)
 
 
 def tool_hotkey_or_type(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -356,11 +369,15 @@ def tool_browser(args: Dict[str, Any]) -> Dict[str, Any]:
     act = str(args.get("action", "search") or "search").lower()
     if act == "open_url":
         return browser_cdp.open_url(str(args.get("url", "") or args.get("target", "")), browser=str(args.get("browser", "")))
+    if act == "switch_tab":
+        return browser_cdp.switch_tab(str(args.get("target", "") or args.get("query", "")))
     if act == "dom":
         return browser_cdp.dom_interact(
             action=str(args.get("dom_action", "click")),
             target=str(args.get("target", "")),
             text=str(args.get("text", "")),
+            submit=bool(args.get("submit", False)),
+            timeout_sec=float(args.get("timeout_sec", 5.0) or 5.0),
         )
     if act == "read":
         return browser_cdp.read_active_page(max_chars=int(args.get("max_chars", 2200) or 2200))
@@ -562,11 +579,20 @@ def tool_file_manage(args: Dict[str, Any]) -> Dict[str, Any]:
     if act == "exists":
         return {"success": True, "exists": src.exists(), "is_dir": src.is_dir(), "path": str(src), "message": f"{src} exists={src.exists()}"}
 
+    if act == "latest_download":
+        from automation.smart_waiter import smart_waiter
+
+        return smart_waiter.wait_for_download(
+            directory=str(args.get("path", "")).strip() or None,
+            timeout_sec=float(args.get("timeout_sec", 0.5) or 0.5),
+            since_ts=0.0,
+        )
+
     if act == "delete":
         tier, reason = action_firewall.evaluate_action("file_delete", str(src))
         if tier == RiskTier.TIER_3_FORBIDDEN:
             return {"success": False, "error": "FIREWALL_BLOCKED", "message": reason}
-        if tier == RiskTier.TIER_2_CONFIRMATION and not args.get("confirmed", False):
+        if tier == RiskTier.TIER_2_CRITICAL and not args.get("confirmed", False):
             return {"success": False, "requires_confirmation": True, "message": f"Delete confirmation required: {reason}"}
         if not src.exists():
             return {"success": False, "message": f"Path not found: {src}"}
@@ -652,23 +678,41 @@ def tool_verify_screen(args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def tool_delegate_to_opencode(args: Dict[str, Any]) -> Dict[str, Any]:
-    """Tier-3 delegation to local OpenCode CLI session with AST + KillSwitch + TransactionalLedger guards."""
+    """Tier-3 delegation to local OpenCode CLI session; strictly gated behind explicit user permission."""
     from agent.opencode_bridge import opencode_bridge
+    from core.state_store import state_store
 
     prompt = str(args.get("prompt", "") or args.get("goal", "") or "").strip()
     if not prompt:
         return {"success": False, "message": "Missing 'prompt' for delegate_to_opencode."}
 
     target_cwd = str(args.get("cwd", "") or settings.WORKSPACE_DIR).strip()
-    tier, reason = action_firewall.evaluate_action("write_file", target_cwd, {"prompt": prompt[:180]})
+    tier, reason = action_firewall.evaluate_action("delegate_to_opencode", target_cwd, {"prompt": prompt[:180]})
     if tier == RiskTier.TIER_3_FORBIDDEN:
         return {"success": False, "error": reason, "message": reason}
-    if tier == RiskTier.TIER_2_CRITICAL and not bool(args.get("approved", False)):
+
+    approved = bool(args.get("approved", False)) or opencode_bridge.consume_permission(prompt)
+    if not approved:
+        files_req = list(args.get("files") or [])
+        state_store.update_brain(
+            pending_opencode_request={
+                "prompt": prompt,
+                "cwd": target_cwd,
+                "files": files_req,
+                "session_id": args.get("session_id"),
+                "created_at": time.time(),
+            }
+        )
         return {
             "success": False,
             "requires_confirmation": True,
-            "risk_tier": int(tier),
-            "message": f"Firewall confirmation required for OpenCode workspace edits: {reason}",
+            "risk_tier": int(RiskTier.TIER_2_CRITICAL),
+            "tool": "delegate_to_opencode",
+            "pending_opencode_prompt": prompt,
+            "message": (
+                f"Ishu, permission is required before I use OpenCode for '{prompt[:100]}'. "
+                "Say 'yes' or 'allow OpenCode' to proceed, or 'no' to cancel."
+            ),
         }
 
     files = list(args.get("files") or [])
@@ -679,6 +723,8 @@ def tool_delegate_to_opencode(args: Dict[str, Any]) -> Dict[str, Any]:
         session_id=args.get("session_id"),
         fork=bool(args.get("fork", False)),
         timeout_sec=float(args.get("timeout_sec", 120.0) or 120.0),
+        require_permission=True,
+        approved=True,
     )
     return {
         "success": res.success,
@@ -689,6 +735,62 @@ def tool_delegate_to_opencode(args: Dict[str, Any]) -> Dict[str, Any]:
         "error": res.error,
         "message": res.text_output or (f"OpenCode completed ({len(res.touched_files)} files)." if res.success else res.error),
     }
+
+
+def tool_numbers_overlay(args: Dict[str, Any]) -> Dict[str, Any]:
+    from automation.vision_som import vision_som
+
+    action = str(args.get("action", "show")).strip().lower()
+    if action == "show":
+        return vision_som.show_numbers(monitor_index=int(args.get("monitor_index", 1)))
+    if action == "hide":
+        return vision_som.hide_numbers()
+    if action == "click":
+        return vision_som.click_numbered_control(
+            int(args.get("num", args.get("id", 0))),
+            button=str(args.get("button", "left")),
+            double=bool(args.get("double", False)),
+        )
+    return {"success": False, "message": f"Unknown numbers_overlay action '{action}'."}
+
+
+def tool_user_workflow(args: Dict[str, Any]) -> Dict[str, Any]:
+    from brain.user_workflows import user_workflow_engine
+
+    action = str(args.get("action", "list")).strip().lower()
+    name = str(args.get("name", ""))
+    if action == "save":
+        return user_workflow_engine.save_workflow(name, str(args.get("steps", "")))
+    if action == "run":
+        return user_workflow_engine.run_workflow(name, args.get("input"))
+    if action == "delete":
+        return user_workflow_engine.delete_workflow(name)
+    return user_workflow_engine.list_workflows()
+
+
+def tool_wait(args: Dict[str, Any]) -> Dict[str, Any]:
+    from automation.smart_waiter import smart_waiter
+
+    kind = str(args.get("kind", "settle") or "settle").strip().lower()
+    timeout_s = float(args.get("timeout_sec", 5.0) or 5.0)
+    if kind == "window":
+        return smart_waiter.wait_for_window(str(args.get("target", "")), timeout_sec=timeout_s, focus=bool(args.get("focus", True)))
+    if kind == "download":
+        return smart_waiter.wait_for_download(directory=args.get("path"), timeout_sec=timeout_s)
+    if kind == "text":
+        return smart_waiter.wait_until_text(str(args.get("target", "")), timeout_sec=timeout_s)
+    return smart_waiter.wait_for_screen_settle(timeout_ms=int(args.get("timeout_ms", 900) or 900))
+
+
+def tool_screenshot_clipboard(args: Dict[str, Any]) -> Dict[str, Any]:
+    from automation.vision_som import vision_som
+
+    action = str(args.get("action", "copy") or "copy").strip().lower()
+    if action == "highlight":
+        return vision_som.highlight_target(str(args.get("target", "")), ttl_ms=int(args.get("ttl_ms", 5000) or 5000))
+    region = args.get("region")
+    reg_tuple = tuple(int(v) for v in region) if isinstance(region, (list, tuple)) and len(region) == 4 else None
+    return vision_som.copy_screenshot_to_clipboard(region=reg_tuple)  # type: ignore[arg-type]
 
 
 TOOL_REGISTRY: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
@@ -717,6 +819,10 @@ TOOL_REGISTRY: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
     "gui_agent": tool_gui_agent,
     "system_telemetry": tool_system_telemetry,
     "delegate_to_opencode": tool_delegate_to_opencode,
+    "numbers_overlay": tool_numbers_overlay,
+    "user_workflow": tool_user_workflow,
+    "wait": tool_wait,
+    "screenshot_clipboard": tool_screenshot_clipboard,
 }
 
 

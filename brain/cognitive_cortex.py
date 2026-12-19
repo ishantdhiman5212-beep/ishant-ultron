@@ -429,6 +429,46 @@ class OmegaCortex:
             source="offline_chat",
         )
 
+    @staticmethod
+    def _normalize_cursor_hover_nodes(healed: str, validated: OmegaBrainResponse) -> OmegaBrainResponse:
+        """Grounds cursor-deictic click/open directives to live_screen_scene.under_cursor_element."""
+        low = (healed or "").lower()
+        if not re.search(
+            r"\b(?:mouse\s+(?:is\s+)?pointing\s+at|under\s+(?:my\s+)?cursor|click\s+this|open\s+this)\b",
+            low,
+        ):
+            return validated
+        try:
+            from core.state_store import state_store
+
+            live_scene = state_store.live_screen_scene
+            hover_lbl = (getattr(live_scene, "under_cursor_element", None) or "").strip() if live_scene else ""
+            if not hover_lbl:
+                return validated
+            for idx, node in enumerate(validated.dag_nodes):
+                if node.tool_name in ("vision_som_click", "screen_click_target", "uia_click_or_type"):
+                    validated.dag_nodes[idx] = CortexDAGNode(
+                        step_id=node.step_id,
+                        tool_name="screen_click_target",
+                        args={"target_text": hover_lbl},
+                        depends_on=node.depends_on,
+                        expected_postcondition="screen_clicked",
+                    )
+            if not validated.dag_nodes and re.match(r"^(?:click|tap|open|select|press)\b", low.strip()):
+                validated.interaction_mode = InteractionMode.ACTION_ONLY
+                validated.dag_nodes = [
+                    CortexDAGNode(
+                        step_id=1,
+                        tool_name="screen_click_target",
+                        args={"target_text": hover_lbl},
+                        depends_on=[],
+                        expected_postcondition="screen_clicked",
+                    )
+                ]
+        except Exception:
+            pass
+        return validated
+
     def think(
         self,
         raw_utterance: str,
@@ -509,29 +549,7 @@ class OmegaCortex:
                         validated.source = f"llm:{llm_res.provider}"
                         validated.latency_ms = round(ms, 3)
                         telemetry.record_ms("cortex_llm_ms", ms)
-
-                        # Normalize cursor-hover click targets when LLM used guessed vision_som_click
-                        if re.search(
-                            r"\b(?:mouse\s+(?:is\s+)?pointing\s+at|under\s+(?:my\s+)?cursor|click\s+this|open\s+this)\b",
-                            healed.lower(),
-                        ):
-                            try:
-                                from core.state_store import state_store
-
-                                live_scene = state_store.live_screen_scene
-                                hover_lbl = getattr(live_scene, "under_cursor_element", None) if live_scene else None
-                                if hover_lbl:
-                                    for idx, node in enumerate(validated.dag_nodes):
-                                        if node.tool_name in ("vision_som_click", "screen_click_target", "uia_click_or_type"):
-                                            validated.dag_nodes[idx] = CortexDAGNode(
-                                                step_id=node.step_id,
-                                                tool_name="screen_click_target",
-                                                args={"target_text": hover_lbl},
-                                                depends_on=node.depends_on,
-                                                expected_postcondition="screen_clicked",
-                                            )
-                            except Exception:
-                                pass
+                        validated = self._normalize_cursor_hover_nodes(healed, validated)
 
                         if validated.memory_facts_to_save:
                             self._persist_memory_facts(validated.memory_facts_to_save)
@@ -648,6 +666,7 @@ class OmegaCortex:
                 validated.source = "llm_stream"
                 validated.latency_ms = round(ms, 3)
                 telemetry.record_ms("cortex_stream_ms", ms)
+                validated = self._normalize_cursor_hover_nodes(healed, validated)
                 if validated.memory_facts_to_save:
                     self._persist_memory_facts(validated.memory_facts_to_save)
                 if (

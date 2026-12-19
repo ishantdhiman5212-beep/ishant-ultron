@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Deque, List, Optional, Tuple
 
+import numpy as np
+
 from core.event_bus import EventPriority, event_bus
 from core.state_store import state_store
 from vision_gesture.one_euro_filter import VectorOneEuroFilter
@@ -51,6 +53,11 @@ class GestureStateEnum(str, Enum):
     PALM_HALO_FREEZE = "PALM_HALO_FREEZE"
     FLICK_DISMISS_UP_DOWN = "FLICK_DISMISS_UP_DOWN"
     BIMANUAL_CLAP_MERGE = "BIMANUAL_CLAP_MERGE"
+    # STARK-MARK-X Whole-OS Spatial Control Primitives
+    STARK_RADIAL_MENU = "STARK_RADIAL_MENU"
+    WINDOW_GRAB = "WINDOW_GRAB"
+    THUMB_COMMAND = "THUMB_COMMAND"
+    BIMANUAL_SPREAD = "BIMANUAL_SPREAD"
 
 
 @dataclass(frozen=True)
@@ -68,6 +75,9 @@ class GestureFrameOutput:
     lasso_bbox: Optional[Tuple[int, int, int, int]] = None
     lframe_bbox: Optional[Tuple[int, int, int, int]] = None
     direction: str = ""
+    radial_sector: int = -1
+    radial_center_xy: Optional[Tuple[float, float]] = None
+    speed_px_s: float = 0.0
 
 
 class SpatialGestureFSM:
@@ -122,6 +132,20 @@ class SpatialGestureFSM:
         self._halo_locked_xy: Optional[Tuple[float, float]] = None
         self._suppress_release_click: bool = False
         self._dial_accum_deg: float = 0.0
+
+        # Stark-Mark-X state: Radial Wheel, Window Grab Snap, Double-Click, Smooth Scroll, HUD Trail
+        self._last_frame_ts: float = 0.0
+        self._last_speed_px_s: float = 0.0
+        self._radial_active: bool = False
+        self._radial_center_xy: Optional[Tuple[float, float]] = None
+        self._radial_sector: int = -1
+        self._last_window_snap_ts: float = 0.0
+        self._last_left_click_ts: float = 0.0
+        self._last_left_click_xy: Tuple[float, float] = (0.0, 0.0)
+        self._scroll_accum: float = 0.0
+        self.cursor_trail: Deque[Tuple[float, float]] = deque(maxlen=14)
+        self.latest_hands: List[List[Tuple[float, float, float]]] = []
+        self.latest_handedness: List[int] = []
 
     @staticmethod
     def _dist3(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> float:
@@ -234,11 +258,19 @@ class SpatialGestureFSM:
             self._sculpt_active = False
             self._dual_spread_prev = None
             self._prev_cursor_xy = None
-            state_store.update_gesture(hand_detected=False, active_gesture="IDLE")
+            self._radial_active = False
+            self._radial_sector = -1
+            self._scroll_accum = 0.0
+            self.latest_hands = []
+            self.latest_handedness = []
+            self.cursor_trail.clear()
+            state_store.update_gesture(hand_detected=False, active_gesture="IDLE", radial_sector=-1)
             return GestureFrameOutput(self.state, (0.0, 0.0), None, 1.0, modal_evt, modal_action=modal_evt)
 
         self._last_hand_seen_ts = now
         self._occlusion_released = False
+        self.latest_hands = [list(h) for h in hands[:2]]
+        self.latest_handedness = list(handedness[:2]) if handedness else [1] * min(2, len(hands))
 
         # Dual-fist emergency kill switch (400ms hold)
         if len(hands) >= 2 and len(hands[1]) >= 21:
@@ -280,12 +312,26 @@ class SpatialGestureFSM:
 
         smooth_xyz = self.filter_3d.filter((raw_x, raw_y, anchor_z * 1000.0), timestamp=now, confidence=ptr_conf)
         cur_xy = (float(smooth_xyz[0]), float(smooth_xyz[1]))
-        dx_px = cur_xy[0] - self._prev_cursor_xy[0] if self._prev_cursor_xy is not None else 0.0
-        dy_px = cur_xy[1] - self._prev_cursor_xy[1] if self._prev_cursor_xy is not None else 0.0
-        self._prev_cursor_xy = cur_xy
-
         pinch_ratio = self._dist3(thumb_tip, index_tip) / palm_scale
         right_ratio = self._dist3(thumb_tip, middle_tip) / palm_scale
+
+        # Pre-pinch stabilization: damp micro-tremor when thumb & index begin closing (<14px steps)
+        if not self._pinch_active and self.pinch_enter_ratio < pinch_ratio <= 0.45 and self._prev_cursor_xy is not None:
+            step_d = math.hypot(cur_xy[0] - self._prev_cursor_xy[0], cur_xy[1] - self._prev_cursor_xy[1])
+            if step_d < 14.0:
+                cur_xy = (
+                    0.72 * self._prev_cursor_xy[0] + 0.28 * cur_xy[0],
+                    0.72 * self._prev_cursor_xy[1] + 0.28 * cur_xy[1],
+                )
+
+        dt_frame = max(0.004, now - self._last_frame_ts) if self._last_frame_ts > 0.0 else 0.016
+        self._last_frame_ts = now
+        dx_px = cur_xy[0] - self._prev_cursor_xy[0] if self._prev_cursor_xy is not None else 0.0
+        dy_px = cur_xy[1] - self._prev_cursor_xy[1] if self._prev_cursor_xy is not None else 0.0
+        self._last_speed_px_s = math.hypot(dx_px, dy_px) / dt_frame
+        self._prev_cursor_xy = cur_xy
+        self.cursor_trail.append(cur_xy)
+
         self._lookback_ring.append((now, cur_xy[0], cur_xy[1], pinch_ratio))
 
         event_name = ""
@@ -327,6 +373,24 @@ class SpatialGestureFSM:
         if traj.gesture_name == "AIR_LASSO_CIRCLE":
             self.state = GestureStateEnum.AIR_LASSO_CIRCLE
             return self._emit_output(cur_xy, None, pinch_ratio, traj.event_name, 0, "circle_to_analyze", 0, (dx_px, dy_px), lasso_bbox=traj.bbox)
+
+        if traj.gesture_name == "BIMANUAL_SPREAD":
+            self.state = GestureStateEnum.BIMANUAL_SPREAD
+            return self._emit_output(cur_xy, None, pinch_ratio, traj.event_name, 0, "task_view_spread", 0, (dx_px, dy_px))
+
+        if traj.gesture_name == "THUMB_COMMAND":
+            self.state = GestureStateEnum.THUMB_COMMAND
+            return self._emit_output(
+                cur_xy,
+                None,
+                pinch_ratio,
+                traj.event_name,
+                0,
+                f"thumb_{traj.direction}",
+                0,
+                (dx_px, dy_px),
+                direction=traj.direction,
+            )
 
         if traj.gesture_name == "AIR_DIAL_ROTARY" and abs(traj.dial_delta_deg) >= 3.5:
             self._suppress_release_click = True
@@ -412,6 +476,84 @@ class SpatialGestureFSM:
             self._sculpt_active = False
             modal_action = "sculpt_modal_end"
 
+        # --- Stark Holographic Radial Command Wheel (Index + Pinky Summon) ---
+        r_np = np.asarray(pts, dtype=np.float32)
+        if TrajectoryClassifier.is_stark_radial_pose(r_np, palm_scale):
+            if not self._radial_active:
+                self._radial_active = True
+                self._radial_center_xy = cur_xy
+                self._radial_sector = -1
+                event_name = "radial_open"
+            cx0, cy0 = self._radial_center_xy or cur_xy
+            ox = cur_xy[0] - cx0
+            oy = cur_xy[1] - cy0
+            if math.hypot(ox, oy) >= 34.0:
+                deg = (math.degrees(math.atan2(oy, ox)) + 90.0 + 22.5) % 360.0
+                self._radial_sector = int(deg // 45.0) % 8
+            else:
+                self._radial_sector = -1
+            self.state = GestureStateEnum.STARK_RADIAL_MENU
+            return self._emit_output(
+                (cx0, cy0),
+                None,
+                pinch_ratio,
+                event_name,
+                0,
+                f"radial_sector:{self._radial_sector}",
+                0,
+                (dx_px, dy_px),
+                radial_sector=self._radial_sector,
+                radial_center_xy=(cx0, cy0),
+            )
+        elif self._radial_active:
+            sel_sector = self._radial_sector
+            sel_center = self._radial_center_xy
+            self._radial_active = False
+            self._radial_sector = -1
+            self._radial_center_xy = None
+            if sel_sector >= 0:
+                self.state = GestureStateEnum.HOVER
+                return self._emit_output(
+                    cur_xy,
+                    None,
+                    pinch_ratio,
+                    "radial_execute",
+                    0,
+                    f"radial_exec:{sel_sector}",
+                    0,
+                    (dx_px, dy_px),
+                    radial_sector=sel_sector,
+                    radial_center_xy=sel_center,
+                )
+
+        # --- Single-Hand Window Grab & Throw Snap (Right Fist without left modifier & unpinched) ---
+        if (
+            left_pts is None
+            and not self._pinch_active
+            and pinch_ratio > self.pinch_enter_ratio
+            and not TrajectoryClassifier.detect_thumb_command(r_np, palm_scale)
+            and self._is_fist(pts)
+        ):
+            self._two_finger_prev_xy = None
+            self.state = GestureStateEnum.WINDOW_GRAB
+            mvx = float(self.trajectory._last_metrics["wrist_vx"])
+            mvy = float(self.trajectory._last_metrics["wrist_vy"])
+            snap_dir = ""
+            if (now - self._last_window_snap_ts) >= 0.45:
+                if abs(mvx) >= 1.15 and abs(mvx) >= abs(mvy) * 1.15:
+                    snap_dir = "right" if mvx > 0 else "left"
+                elif abs(mvy) >= 1.15 and abs(mvy) > abs(mvx) * 1.15:
+                    snap_dir = "up" if mvy < 0 else "down"
+                if snap_dir:
+                    self._last_window_snap_ts = now
+                    modal_action = f"window_snap_{snap_dir}"
+                    event_name = modal_action
+            if not modal_action:
+                modal_action = "window_grab_hold"
+            return self._emit_output(
+                cur_xy, None, pinch_ratio, event_name, 0, modal_action, 0, (dx_px, dy_px), direction=snap_dir
+            )
+
         # --- Single-Hand Schmitt Trigger Click / Drag / Scroll ---
         if not self._pinch_active:
             if pinch_ratio <= self.pinch_enter_ratio:
@@ -440,16 +582,22 @@ class SpatialGestureFSM:
                     if abs(dx) >= 0.085 and abs(dx) > abs(dy) * 1.4 and (now - self._last_tab_swipe_ts) >= 0.65:
                         self._last_tab_swipe_ts = now
                         event_name = "tab_next" if dx > 0 else "tab_prev"
-                    elif abs(dy) >= 0.025:
-                        scroll_clicks = max(-8, min(8, int(-dy * 90)))
-                        if scroll_clicks != 0:
-                            event_name = "scroll_up" if scroll_clicks > 0 else "scroll_down"
+                    elif abs(dy) >= 0.012:
+                        self._scroll_accum += -dy * 90.0
+                        if abs(dy) >= 0.025 or abs(self._scroll_accum) >= 1.0:
+                            raw_clicks = int(-dy * 90) if abs(dy) >= 0.025 else int(self._scroll_accum)
+                            if raw_clicks != 0:
+                                scroll_clicks = max(-8, min(8, raw_clicks))
+                                self._scroll_accum = 0.0 if abs(dy) >= 0.025 else (self._scroll_accum - raw_clicks)
+                                event_name = "scroll_up" if scroll_clicks > 0 else "scroll_down"
                 self._two_finger_prev_xy = mid_xy
             else:
                 self._two_finger_prev_xy = None
+                self._scroll_accum = 0.0
                 self.state = GestureStateEnum.HOVER
         else:
             self._two_finger_prev_xy = None
+            self._scroll_accum = 0.0
             if pinch_ratio >= self.pinch_exit_ratio:
                 held = now - self._pinch_start_ts
                 click_xy = self._locked_click_xy or cur_xy
@@ -458,6 +606,13 @@ class SpatialGestureFSM:
                     event_name = "dial_end"
                 elif held < self.drag_hold_sec:
                     event_name = "left_click"
+                    if (
+                        (now - self._last_left_click_ts) <= 0.38
+                        and math.hypot(click_xy[0] - self._last_left_click_xy[0], click_xy[1] - self._last_left_click_xy[1]) <= 28.0
+                    ):
+                        modal_action = "double_click"
+                    self._last_left_click_ts = now
+                    self._last_left_click_xy = click_xy
                     if self.on_click_callback:
                         self.on_click_callback(int(click_xy[0]), int(click_xy[1]), "left")
                 else:
@@ -518,6 +673,8 @@ class SpatialGestureFSM:
         lframe_bbox: Optional[Tuple[int, int, int, int]] = None,
         direction: str = "",
         halo_frozen: bool = False,
+        radial_sector: int = -1,
+        radial_center_xy: Optional[Tuple[float, float]] = None,
     ) -> GestureFrameOutput:
         self._last_cursor_xy = cur_xy
         state_store.update_gesture(
@@ -530,6 +687,7 @@ class SpatialGestureFSM:
             dial_deg=round(self._dial_accum_deg, 1),
             lframe_bbox=lframe_bbox,
             halo_frozen=bool(halo_frozen),
+            radial_sector=int(radial_sector),
         )
         return GestureFrameOutput(
             state=self.state,
@@ -545,4 +703,7 @@ class SpatialGestureFSM:
             lasso_bbox=lasso_bbox,
             lframe_bbox=lframe_bbox,
             direction=direction,
+            radial_sector=int(radial_sector),
+            radial_center_xy=radial_center_xy,
+            speed_px_s=round(self._last_speed_px_s, 1),
         )

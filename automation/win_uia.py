@@ -58,8 +58,13 @@ class WindowsUIAEngine:
         except Exception as exc:
             logger.debug("UIA COM init note: %s", exc)
 
-    def get_tree_elements(self, hwnd: Optional[int] = None, max_elements: int = 60) -> List[Dict[str, Any]]:
-        """Slices visible interactable controls under `hwnd` (or foreground window)."""
+    def get_tree_elements(
+        self,
+        hwnd: Optional[int] = None,
+        max_elements: int = 80,
+        include_offscreen: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Slices visible, enabled interactable controls under `hwnd` (or foreground window)."""
         elements: List[Dict[str, Any]] = []
         if sys.platform != "win32":
             return elements
@@ -77,23 +82,41 @@ class WindowsUIAEngine:
                 return elements
 
             cond = self._com_uia.CreateTrueCondition()
+            if not include_offscreen:
+                try:
+                    c_en = self._com_uia.CreatePropertyCondition(30010, True)   # UIA_IsEnabledPropertyId
+                    c_vis = self._com_uia.CreatePropertyCondition(30022, False)  # UIA_IsOffscreenPropertyId
+                    cond = self._com_uia.CreateAndCondition(c_en, c_vis)
+                except Exception:
+                    cond = self._com_uia.CreateTrueCondition()
+
             found = root.FindAll(4, cond)  # TreeScope_Descendants = 4
             if not found:
                 return elements
 
-            for i in range(min(int(found.Length), max_elements)):
+            cap = int(found.Length)
+            scan_limit = min(cap, max_elements * 4)
+            for i in range(scan_limit):
+                if len(elements) >= max_elements:
+                    break
                 el = found.GetElement(i)
                 try:
+                    if not include_offscreen and bool(el.CurrentIsOffscreen):
+                        continue
                     rect = el.CurrentBoundingRectangle
                     w = int(rect.right - rect.left)
                     h = int(rect.bottom - rect.top)
                     if w < 10 or h < 10:
                         continue
+                    name = str(el.CurrentName or "").strip()
+                    aid = str(el.CurrentAutomationId or "").strip()
+                    if not name and not aid:
+                        continue
                     elements.append(
                         {
-                            "name": el.CurrentName or "",
+                            "name": name,
                             "control_type": int(el.CurrentControlType),
-                            "automation_id": el.CurrentAutomationId or "",
+                            "automation_id": aid,
                             "rect": (int(rect.left), int(rect.top), w, h),
                             "uia_element": el,
                         }
@@ -128,9 +151,14 @@ class WindowsUIAEngine:
             return None
 
     def click_or_type(self, action: str = "click", target: str = "", text: str = "") -> Dict[str, Any]:
-        """Finds best fuzzy matching UIA element by Name/AutomationId and invokes or clicks it."""
+        """
+        Finds best fuzzy matching UIA element by Name/AutomationId, scrolls it into view, and
+        executes native UIA patterns (`Invoke`, `Toggle`, `ExpandCollapse`, `SelectionItem`, `Value`)
+        with pointer-borrowing Win32 fallback.
+        """
         elements = self.get_tree_elements(max_elements=80)
         q = (target or "").strip().lower()
+        act = (action or "click").strip().lower()
         best_el: Optional[Dict[str, Any]] = None
         best_score = 0.0
 
@@ -146,25 +174,74 @@ class WindowsUIAEngine:
         if best_el is None or best_score < 60.0:
             return {"success": False, "message": f"UIA control '{target}' not found"}
 
+        el_obj = best_el.get("uia_element")
         x, y, w, h = best_el["rect"]
         cx, cy = x + w // 2, y + h // 2
-        if action == "type" and text:
-            win32_input.click_at(cx, cy)
+
+        # Scroll offscreen/overflow items cleanly into view first when supported
+        if el_obj is not None:
+            try:
+                sp = el_obj.GetCurrentPattern(10017)  # UIA_ScrollItemPatternId
+                if sp is not None:
+                    sp.ScrollIntoView()
+            except Exception:
+                pass
+
+        if act in ("type", "set_value") and text:
+            if el_obj is not None:
+                try:
+                    vp = el_obj.GetCurrentPattern(10002)  # UIA_ValuePatternId
+                    if vp is not None and not bool(getattr(vp, "CurrentIsReadOnly", False)):
+                        vp.SetValue(str(text))
+                        return {"success": True, "message": f"UIA ValuePattern set on '{best_el['name']}'", "rect": best_el["rect"]}
+                except Exception:
+                    pass
+            win32_input.borrow_pointer_and_click(cx, cy, restore_pointer=False)
             win32_input.send_unicode_text(text)
             return {"success": True, "message": f"UIA typed into '{best_el['name']}'", "rect": best_el["rect"]}
 
-        # Try native InvokePattern first, fall back to Win32 click
-        try:
-            el_obj = best_el.get("uia_element")
-            if el_obj is not None:
-                pat = el_obj.GetCurrentPattern(10000)  # UIA_InvokePatternId
-                if pat is not None:
-                    pat.Invoke()
-                    return {"success": True, "message": f"Invoked UIA '{best_el['name']}'", "rect": best_el["rect"]}
-        except Exception:
-            pass
+        if act == "toggle" and el_obj is not None:
+            try:
+                tp = el_obj.GetCurrentPattern(10015)  # UIA_TogglePatternId
+                if tp is not None:
+                    tp.Toggle()
+                    return {"success": True, "message": f"Toggled UIA '{best_el['name']}'", "rect": best_el["rect"]}
+            except Exception:
+                pass
 
-        ok = win32_input.click_at(cx, cy)
+        if act in ("expand", "collapse") and el_obj is not None:
+            try:
+                ep = el_obj.GetCurrentPattern(10005)  # UIA_ExpandCollapsePatternId
+                if ep is not None:
+                    if act == "expand":
+                        ep.Expand()
+                    else:
+                        ep.Collapse()
+                    return {"success": True, "message": f"{act.title()}ed UIA '{best_el['name']}'", "rect": best_el["rect"]}
+            except Exception:
+                pass
+
+        if act == "select" and el_obj is not None:
+            try:
+                sel = el_obj.GetCurrentPattern(10010)  # UIA_SelectionItemPatternId
+                if sel is not None:
+                    sel.Select()
+                    return {"success": True, "message": f"Selected UIA '{best_el['name']}'", "rect": best_el["rect"]}
+            except Exception:
+                pass
+
+        # Try native InvokePattern / Toggle / Selection fallback before pointer-borrowed Win32 click
+        if el_obj is not None:
+            for pat_id, fn_name in ((10000, "Invoke"), (10015, "Toggle"), (10010, "Select")):
+                try:
+                    pat = el_obj.GetCurrentPattern(pat_id)
+                    if pat is not None and hasattr(pat, fn_name):
+                        getattr(pat, fn_name)()
+                        return {"success": True, "message": f"UIA {fn_name} '{best_el['name']}'", "rect": best_el["rect"]}
+                except Exception:
+                    continue
+
+        ok = win32_input.borrow_pointer_and_click(cx, cy)
         return {"success": ok, "message": f"Clicked UIA '{best_el['name']}' at ({cx}, {cy})", "rect": best_el["rect"]}
 
 

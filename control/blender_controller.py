@@ -5,6 +5,7 @@ Sub-System: Control Bridge / 3D DCC Automation & Physical Input Actuation
 """
 
 import os
+import ast
 import sys
 import glob
 import json
@@ -33,6 +34,11 @@ logger = logging.getLogger("Ultron.BlenderController")
 # Known Blender paths on Windows
 STANDARD_BLENDER_PATHS = [
     r"C:\Users\Ishant Dhiman\Blender\blender.exe",
+    r"C:\Program Files\Blender Foundation\Blender 5.4\blender.exe",
+    r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe",
+    r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe",
+    r"C:\Program Files\Blender Foundation\Blender 5.1\blender.exe",
+    r"C:\Program Files\Blender Foundation\Blender 5.0\blender.exe",
     r"C:\Program Files\Blender Foundation\Blender 4.5\blender.exe",
     r"C:\Program Files\Blender Foundation\Blender 4.4\blender.exe",
     r"C:\Program Files\Blender Foundation\Blender 4.3\blender.exe",
@@ -234,14 +240,35 @@ class BlenderController:
 
         return False
 
+    def _has_visible_blender_window(self) -> bool:
+        """Returns True if a visible Win32 Blender window handle already exists."""
+        try:
+            import win32gui
+
+            found = False
+
+            def _enum(hwnd, _):
+                nonlocal found
+                if not found and win32gui.IsWindowVisible(hwnd):
+                    if "blender" in (win32gui.GetWindowText(hwnd) or "").lower():
+                        found = True
+
+            win32gui.EnumWindows(_enum, None)
+            return found
+        except Exception:
+            return False
+
     def wait_for_blender_window(self, timeout: float = 10.0) -> bool:
-        """Waits until Blender's GUI window is visible and focused."""
+        """Waits until Blender's GUI window is visible (trying focus, without stalling on Windows SetForegroundWindow locks)."""
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self.focus_blender():
-                time.sleep(0.5)
+                time.sleep(0.35)
                 return True
-            time.sleep(0.35)
+            if self._has_visible_blender_window():
+                time.sleep(0.35)
+                return True
+            time.sleep(0.25)
         return False
 
     def get_blender_window_rect(self) -> Tuple[int, int, int, int]:
@@ -290,6 +317,21 @@ class BlenderController:
         try:
             with socket.create_connection((self.socket_host, self.socket_port), timeout=timeout):
                 return True
+        except Exception:
+            return False
+
+    def ping_socket_bridge(self, port: Optional[int] = None, timeout: float = 0.5) -> bool:
+        """Verifies the live bpy socket listener is actively ticking inside Blender's main timer loop."""
+        target_port = int(port or self.socket_port)
+        try:
+            with socket.create_connection((self.socket_host, target_port), timeout=timeout) as sock:
+                sock.settimeout(timeout)
+                sock.sendall(b'{"ping": true}\n')
+                raw = sock.recv(1024).decode("utf-8", errors="ignore").strip()
+                if not raw:
+                    return False
+                res = json.loads(raw)
+                return bool(res.get("ok") and res.get("pong"))
         except Exception:
             return False
 
@@ -351,11 +393,14 @@ class BlenderController:
             "                if not d: break\n"
             "                buf += d\n"
             "            req = _ul_json.loads(buf.decode('utf-8'))\n"
-            "            out = _ul_io.StringIO()\n"
-            "            ns = {'bpy': _ul_bpy}\n"
-            "            with _ul_ctx.redirect_stdout(out):\n"
-            "                exec(req.get('code', ''), ns)\n"
-            "            resp = {'ok': True, 'stdout': out.getvalue()}\n"
+            "            if req.get('ping'):\n"
+            "                resp = {'ok': True, 'pong': True}\n"
+            "            else:\n"
+            "                out = _ul_io.StringIO()\n"
+            "                ns = {'bpy': _ul_bpy}\n"
+            "                with _ul_ctx.redirect_stdout(out):\n"
+            "                    exec(req.get('code', ''), ns)\n"
+            "                resp = {'ok': True, 'stdout': out.getvalue()}\n"
             "        except Exception as _e:\n"
             "            resp = {'ok': False, 'error': str(_e)}\n"
             "        try:\n"
@@ -371,12 +416,44 @@ class BlenderController:
             "_ultron_start_socket_bridge()\n"
         )
 
-    def execute_bpy_script(self, script_code: str, in_background: bool = False, output_file: Optional[str] = None) -> Tuple[bool, str, Dict[str, Any]]:
+    def _build_interactive_hooks(self) -> str:
+        """Bundles both TCP socket listener and 60 Hz SeqLock telemetry/command bpy hooks."""
+        hooks = [self._generate_socket_listener_preamble()]
+        try:
+            from agent.blender_visual_critic import BlenderTelemetryBridge
+
+            telem_code = BlenderTelemetryBridge.build_bpy_timer_hook_snippet()
+            indented = "\n".join(f"    {line}" for line in telem_code.splitlines())
+            hooks.append(
+                "\n# --- Ultron Live 60Hz SeqLock Telemetry & Command Hook ---\n"
+                "try:\n"
+                f"{indented}\n"
+                "except Exception as _ul_telem_exc:\n"
+                "    print(f'Ultron SHM timer hook note: {_ul_telem_exc}')\n"
+            )
+        except Exception:
+            pass
+        return "\n".join(hooks)
+
+    def execute_bpy_script(
+        self,
+        script_code: str,
+        in_background: bool = False,
+        output_file: Optional[str] = None,
+        timeout: float = 120.0,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Executes a Python script inside Blender's embedded Python runtime.
-        - If in_background=False and the live bpy socket bridge is active, executes inside the existing Blender scene.
-        - Otherwise launches Blender with the background socket listener attached for future fast updates.
+        - Validates Python AST upfront before spawning Blender.
+        - Uses `--python-exit-code 1` and traceback scanning so crashes are never masked.
+        - In GUI mode, attaches socket + SHM timer hooks and waits for socket PING readiness.
         """
+        try:
+            ast.parse(script_code or "")
+        except SyntaxError as syn_err:
+            err_txt = f"Blender bpy SyntaxError at line {syn_err.lineno}: {syn_err.msg}"
+            return False, err_txt, {"error": err_txt, "syntax_error": True}
+
         if not in_background and self.is_socket_bridge_alive():
             t0 = time.time()
             ok, res = self.send_bpy_command(script_code)
@@ -390,20 +467,20 @@ class BlenderController:
         if not self.is_available():
             return False, "Blender executable not found, Ishu.", {}
 
-        # Save script to temporary file (attach loopback socket bridge for interactive GUI launches)
+        # Save script to temporary file (attach socket + SHM timer hooks for interactive GUI launches)
         temp_dir = tempfile.gettempdir()
         script_path = os.path.join(temp_dir, f"ultron_blender_{int(time.time())}.py")
         self.last_generated_script = script_path
-        final_code = script_code if in_background else (script_code + "\n" + self._generate_socket_listener_preamble())
+        final_code = script_code if in_background else (script_code + "\n" + self._build_interactive_hooks())
 
         with open(script_path, "w", encoding="utf-8") as f:
             f.write(final_code)
 
         cmd = [self.blender_exe]
         if in_background:
-            cmd.extend(["-b", "--python", script_path])
+            cmd.extend(["-b", "--python-exit-code", "1", "--python", script_path])
         else:
-            cmd.extend(["--python", script_path])
+            cmd.extend(["--python-exit-code", "1", "--python", script_path])
 
         start_time = time.time()
         try:
@@ -413,26 +490,49 @@ class BlenderController:
                     cmd,
                     capture_output=True,
                     text=True,
-                    timeout=120,
+                    timeout=float(timeout),
                     creationflags=creation_flags
                 )
                 elapsed = time.time() - start_time
-                if proc.returncode == 0:
+                combined_out = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+                has_tb = "Traceback (most recent call last):" in combined_out
+                if proc.returncode == 0 and not has_tb:
                     return True, f"Blender script executed successfully in {elapsed:.2f}s, Ishu.", {
-                        "stdout": proc.stdout[-1000:],
+                        "stdout": (proc.stdout or "")[-1000:],
                         "script_path": script_path,
                         "elapsed": elapsed
                     }
                 else:
-                    err_msg = proc.stderr[-800:] if proc.stderr else proc.stdout[-800:]
-                    return False, f"Blender script failed with error: {err_msg}", {"error": err_msg}
+                    err_msg = (proc.stderr or "").strip()[-800:] or (proc.stdout or "").strip()[-800:]
+                    return False, f"Blender script failed with error: {err_msg}", {
+                        "error": err_msg,
+                        "returncode": proc.returncode,
+                        "traceback_detected": has_tb,
+                    }
             else:
-                # Interactive execution
-                subprocess.Popen(cmd)
+                # Interactive execution with crash detection + socket readiness barrier
+                proc = subprocess.Popen(cmd)
                 self.wait_for_blender_window(timeout=10.0)
+                socket_ready = False
+                is_real_proc = isinstance(getattr(proc, "pid", None), int)
+                if is_real_proc:
+                    sock_deadline = time.time() + 10.0
+                    while time.time() < sock_deadline:
+                        rc = proc.poll() if hasattr(proc, "poll") else None
+                        if isinstance(rc, int) and rc != 0:
+                            return False, f"Blender GUI exited unexpectedly with code {rc}.", {
+                                "error": f"Blender exit code {rc}",
+                                "returncode": rc,
+                                "script_path": script_path,
+                            }
+                        if self.ping_socket_bridge(timeout=0.35):
+                            socket_ready = True
+                            break
+                        time.sleep(0.25)
                 elapsed = time.time() - start_time
                 return True, f"Blender launched with your 3D model active in the viewport ({elapsed:.2f}s), Ishu.", {
-                    "script_path": script_path
+                    "script_path": script_path,
+                    "socket_ready": socket_ready,
                 }
         except Exception as e:
             logger.error(f"Error running bpy script: {e}")

@@ -147,6 +147,12 @@ class DAGPlanner:
             return True
         if any(term in g for term in cls._LAPTOP_ACTION_TERMS):
             return False
+        if re.search(
+            r"\b(?:create|make|build|generate|design|model|sculpt|craft|render|spawn)\b[\w\s,'-]{0,60}?(?:\b3d(?:\s+(?:model|asset|mesh|object|scene))?\b|\b(?:in|with|using|inside)\s+blender\b)",
+            g,
+            re.IGNORECASE,
+        ):
+            return False
         if any(term in g for term in ("batch rename", "convert csv", "parse json", "extract zip", "compress folder", "batch ", "convert ", "merge ", "extract ", "plot ")):
             return False
         if any(term in g for term in ("navigate to ", "go to https://", "go to http://", "browse to ", "open url ", "search for ", "google ", "youtube ", "wikipedia")):
@@ -192,24 +198,39 @@ class DAGPlanner:
     def _create_single_node(self, goal: str, node_id: str = "node_1") -> DAGNode:
         """Decomposes a single sub-action goal into a concrete DAGNode."""
         goal_lower = goal.lower()
-
-        # 1. Check Episodic Memory for Learned Skills
-        learned_skills = episodic_memory.search_skills(goal, limit=1)
-        if learned_skills and learned_skills[0].get("similarity", 1.0) > 0.70:
-            skill = learned_skills[0]
-            logger.info("Recalled pre-mastered skill from episodic memory: '%s'", skill["skill_name"])
-            return DAGNode(
-                node_id=node_id,
-                title=f"Execute Mastered Skill: {skill['skill_name']}",
-                modality=ExecutionModality.DYNAMIC_SKILL,
-                status=NodeStatus.PENDING,
-                action_plan=AgentStepPlan(
-                    thought=f"Executing recalled skill: {skill['intent_description']}",
-                    action_type=ActionType.DYNAMIC_PYTHON,
-                    script_code=skill["python_code"],
-                    target_name=skill["skill_name"]
-                )
+        is_3d_intent = bool(
+            re.search(
+                r"\b(?:create|make|build|generate|design|model|sculpt|craft|render|spawn)\b[\w\s,'-]{0,60}?(?:\b3d(?:\s+(?:model|asset|mesh|object|scene))?\b|\b(?:in|with|using|inside)\s+blender\b)"
+                r"|\b(?:in|with|using|inside)\s+blender\b[\w\s,'-]{0,40}?\b(?:create|make|build|generate|design|model|sculpt|craft|render|spawn)\b",
+                goal_lower,
+                re.IGNORECASE,
             )
+        )
+
+        # 1. Check Episodic Memory for Learned Skills (skip Blender/3D & require real token similarity >= 0.78)
+        if not is_3d_intent and "blender" not in goal_lower:
+            learned_skills = episodic_memory.search_skills(goal, limit=1)
+            if learned_skills:
+                skill = learned_skills[0]
+                sim = skill.get("similarity")
+                if sim is None:
+                    g_toks = set(re.findall(r"[a-z0-9]+", goal_lower))
+                    s_toks = set(re.findall(r"[a-z0-9]+", str(skill.get("intent_description", "")).lower()))
+                    sim = (len(g_toks & s_toks) / max(1, len(g_toks | s_toks))) if (g_toks and s_toks) else 0.0
+                if float(sim) > 0.78:
+                    logger.info("Recalled pre-mastered skill from episodic memory: '%s'", skill["skill_name"])
+                    return DAGNode(
+                        node_id=node_id,
+                        title=f"Execute Mastered Skill: {skill['skill_name']}",
+                        modality=ExecutionModality.DYNAMIC_SKILL,
+                        status=NodeStatus.PENDING,
+                        action_plan=AgentStepPlan(
+                            thought=f"Executing recalled skill: {skill['intent_description']}",
+                            action_type=ActionType.DYNAMIC_PYTHON,
+                            script_code=skill["python_code"],
+                            target_name=skill["skill_name"]
+                        )
+                    )
 
         # 2. Native Ultron UI Fast-Path
         if any(term in goal_lower for term in [
@@ -229,8 +250,8 @@ class DAGPlanner:
                 )
             )
 
-        # 3. Win32 & Sovereign Laptop Control Fast-Path (or Universal In-App command)
-        if any(term in goal_lower for term in self._LAPTOP_ACTION_TERMS) or self._is_universal_in_app(goal_lower):
+        # 3. Win32 & Sovereign Laptop Control Fast-Path (or Universal In-App / 3D command)
+        if is_3d_intent or any(term in goal_lower for term in self._LAPTOP_ACTION_TERMS) or self._is_universal_in_app(goal_lower):
             action_type = ActionType.LAUNCH_APP
             if any(k in goal_lower for k in ["click", "mouse", "scroll", "drag"]):
                 action_type = ActionType.CLICK

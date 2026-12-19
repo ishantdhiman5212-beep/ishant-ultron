@@ -105,6 +105,10 @@ class TrajectoryClassifier:
         self._last_lasso_ts: float = 0.0
         self._last_flick_ts: float = 0.0
         self._last_clap_ts: float = 0.0
+        self._last_spread_ts: float = 0.0
+        self._last_thumb_ts: float = 0.0
+        self._thumb_hold_frames: int = 0
+        self._last_thumb_dir: str = ""
         self._last_lframe_ts: float = 0.0
         self._last_metrics = np.zeros((), dtype=TRAJECTORY_METRIC_DTYPE)
 
@@ -112,6 +116,8 @@ class TrajectoryClassifier:
         self.right_ring.clear()
         self.left_ring.clear()
         self._dial_ref_deg = None
+        self._thumb_hold_frames = 0
+        self._last_thumb_dir = ""
 
     @staticmethod
     def _finger_extended(pts: np.ndarray, mcp_i: int, tip_i: int, palm: float, thresh: float = 1.32) -> bool:
@@ -148,6 +154,33 @@ class TrajectoryClassifier:
             if cls._finger_extended(pts, mcp_i, tip_i, palm, thresh=1.22 if tip_i == 4 else 1.35)
         )
         return ext_count >= 5
+
+    @classmethod
+    def is_stark_radial_pose(cls, pts: np.ndarray, palm: float) -> bool:
+        """Index + Pinky extended ('Stark Holo-Summon'), Middle + Ring cleanly curled, not pinched."""
+        idx_ext = cls._finger_extended(pts, 5, 8, palm, thresh=1.30)
+        pnk_ext = cls._finger_extended(pts, 17, 20, palm, thresh=1.28)
+        mid_curled = cls._finger_curled(pts, 9, 12, palm, thresh=1.20)
+        rng_curled = cls._finger_curled(pts, 13, 16, palm, thresh=1.20)
+        not_pinched = (float(np.linalg.norm(pts[4] - pts[8])) / max(1e-4, palm)) > 0.44
+        return idx_ext and pnk_ext and mid_curled and rng_curled and not_pinched
+
+    @classmethod
+    def detect_thumb_command(cls, pts: np.ndarray, palm: float) -> str:
+        """Detects clean Thumbs-Up or Thumbs-Down relative to Thumb MCP (`L2`) with all 4 fingers curled."""
+        thumb_len = float(np.linalg.norm(pts[4] - pts[2])) / max(1e-4, palm)
+        thumb_sep = float(np.linalg.norm(pts[4] - pts[5])) / max(1e-4, palm)
+        if thumb_len < 0.72 or thumb_sep < 0.52:
+            return ""
+        for tip_i in (8, 12, 16, 20):
+            if float(np.linalg.norm(pts[tip_i] - pts[0])) / max(1e-4, palm) >= 1.15:
+                return ""
+        dy = float(pts[4, 1] - pts[2, 1])
+        if dy <= -palm * 0.45:
+            return "up"
+        if dy >= palm * 0.45:
+            return "down"
+        return ""
 
     @staticmethod
     def _palm_normal_z(pts: np.ndarray) -> float:
@@ -249,6 +282,23 @@ class TrajectoryClassifier:
                         halo_freeze=True,
                     )
 
+            # 3b) BIMANUAL_SPREAD: both open palms flying cleanly apart -> Task View / Workspace Spread
+            lvx, _, _ = self._wrist_vel(l_seq, l_ts)
+            if (
+                bimanual_dist > 0.36
+                and closing_vel < -1.05
+                and ((vx > 0.35 and lvx < -0.35) or (vx < -0.35 and lvx > 0.35))
+                and (now - self._last_spread_ts) >= 0.65
+                and self._is_open_palm(r_pts, palm_r)
+                and self._is_open_palm(l_pts, palm_l)
+            ):
+                self._last_spread_ts = now
+                self._dial_ref_deg = None
+                return TrajectoryEvent(
+                    gesture_name="BIMANUAL_SPREAD",
+                    event_name="bimanual_spread",
+                )
+
         # --- Single-Hand / Right-Hand Dynamic Primitives ---
         # 4) FLICK_DISMISS_UP_DOWN: rapid open-palm vertical impulse followed by deceleration
         if self._is_open_palm(r_pts, palm_r) and len(r_seq) >= 4 and (now - self._last_flick_ts) >= 0.35:
@@ -345,6 +395,26 @@ class TrajectoryClassifier:
                     )
         else:
             self._dial_ref_deg = None
+
+        # 8) THUMB_COMMAND: clean Thumbs-Up / Thumbs-Down hold (>=2 frames) for confirm/media
+        thumb_dir = self.detect_thumb_command(r_pts, palm_r)
+        if thumb_dir:
+            if thumb_dir == self._last_thumb_dir:
+                self._thumb_hold_frames += 1
+            else:
+                self._last_thumb_dir = thumb_dir
+                self._thumb_hold_frames = 1
+            if self._thumb_hold_frames >= 2 and (now - self._last_thumb_ts) >= 0.65:
+                self._last_thumb_ts = now
+                self._thumb_hold_frames = 0
+                return TrajectoryEvent(
+                    gesture_name="THUMB_COMMAND",
+                    event_name=f"thumb_{thumb_dir}",
+                    direction=thumb_dir,
+                )
+        else:
+            self._thumb_hold_frames = 0
+            self._last_thumb_dir = ""
 
         self._store_metrics(now, vx, vy, vz, roll_deg, 0.0, bimanual_dist, closing_vel)
         return TrajectoryEvent()

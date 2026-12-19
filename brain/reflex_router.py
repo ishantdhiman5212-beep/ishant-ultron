@@ -91,6 +91,18 @@ class ReflexRouter:
         "show desktop": ("window_manage", "window_manage", {"action": "show_desktop"}, "Showing desktop, Ishu."),
         "scroll down": ("scroll_down", "keyboard_shortcut_or_type", {"mode": "scroll", "clicks": -5}, "Scrolling down, Ishu."),
         "scroll up": ("scroll_up", "keyboard_shortcut_or_type", {"mode": "scroll", "clicks": 5}, "Scrolling up, Ishu."),
+        "page down": ("hotkey", "keyboard_shortcut_or_type", {"mode": "hotkey", "keys": ["pagedown"]}, "Page down, Ishu."),
+        "page up": ("hotkey", "keyboard_shortcut_or_type", {"mode": "hotkey", "keys": ["pageup"]}, "Page up, Ishu."),
+        "zoom in": ("hotkey", "keyboard_shortcut_or_type", {"mode": "hotkey", "keys": ["ctrl", "="]}, "Zooming in, Ishu."),
+        "zoom out": ("hotkey", "keyboard_shortcut_or_type", {"mode": "hotkey", "keys": ["ctrl", "-"]}, "Zooming out, Ishu."),
+        "reset zoom": ("hotkey", "keyboard_shortcut_or_type", {"mode": "hotkey", "keys": ["ctrl", "0"]}, "Zoom reset, Ishu."),
+        "go back": ("hotkey", "keyboard_shortcut_or_type", {"mode": "hotkey", "keys": ["alt", "left"]}, "Going back, Ishu."),
+        "go forward": ("hotkey", "keyboard_shortcut_or_type", {"mode": "hotkey", "keys": ["alt", "right"]}, "Going forward, Ishu."),
+        "switch apps": ("hotkey", "keyboard_shortcut_or_type", {"mode": "hotkey", "keys": ["alt", "tab"]}, "Switching apps, Ishu."),
+        "task view": ("hotkey", "keyboard_shortcut_or_type", {"mode": "hotkey", "keys": ["win", "tab"]}, "Task view open, Ishu."),
+        "reopen tab": ("hotkey", "keyboard_shortcut_or_type", {"mode": "hotkey", "keys": ["ctrl", "shift", "t"]}, "Reopened closed tab, Ishu."),
+        "scroll to top": ("hotkey", "keyboard_shortcut_or_type", {"mode": "hotkey", "keys": ["ctrl", "home"]}, "Scrolled to top, Ishu."),
+        "scroll to bottom": ("hotkey", "keyboard_shortcut_or_type", {"mode": "hotkey", "keys": ["ctrl", "end"]}, "Scrolled to bottom, Ishu."),
         # Atomic 2–3 word Persona Switches
         "ai voice": ("persona_switch", "persona_switch", {"persona": "anime_girl"}, ""),
         "female voice": ("persona_switch", "persona_switch", {"persona": "anime_girl"}, ""),
@@ -146,6 +158,10 @@ class ReflexRouter:
     _RE_VOL_SET = re.compile(r"^(?:set\s+)?volume\s+(\d{1,3})\s*%?$", re.I)
     _RE_LAUNCH_APP = re.compile(r"^(?:open|launch|start|focus)\s+([a-z0-9 ._+-]{2,24})$", re.I)
 
+    def __init__(self) -> None:
+        self._last_scroll_ts: float = 0.0
+        self._last_scroll_sign: int = 0
+
     def route_atomic(self, text: str) -> Optional[ReflexMatch]:
         """
         Strict 1–3 word atomic reflex matcher.
@@ -184,9 +200,18 @@ class ReflexRouter:
                 latency_ms=round(ms, 4),
             )
 
+        if self._last_scroll_sign and (time.monotonic() - self._last_scroll_ts) <= 15.0 and low in ("a little more", "scroll more", "little more"):
+            self._last_scroll_ts = time.monotonic()
+            clicks = 2 * self._last_scroll_sign
+            act_name = "scroll_up" if clicks > 0 else "scroll_down"
+            return _done(act_name, "keyboard_shortcut_or_type", {"mode": "scroll", "clicks": clicks}, "Scrolling a little more, Ishu.")
+
         exact = self._EXACT_REFLEXES.get(low)
         if exact is not None:
             intent, tool_name, args, reply = exact
+            if intent in ("scroll_up", "scroll_down") and isinstance(args.get("clicks"), int):
+                self._last_scroll_ts = time.monotonic()
+                self._last_scroll_sign = 1 if int(args["clicks"]) > 0 else -1
             return _done(intent, tool_name, dict(args), reply)
 
         m_vol = self._RE_VOL_SET.match(low)

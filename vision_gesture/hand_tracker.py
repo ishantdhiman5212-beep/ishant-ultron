@@ -191,7 +191,20 @@ def _hand_worker_loop(
     last_video_ts_ms = 0
     fail_count = 0
     fail_start_ts = 0.0
-    hand_connections = [(0, 5), (5, 9), (9, 13), (13, 17), (17, 0), (4, 8), (8, 12)]
+    hand_connections = [
+        # Thumb
+        (0, 1), (1, 2), (2, 3), (3, 4),
+        # Index
+        (0, 5), (5, 6), (6, 7), (7, 8),
+        # Middle
+        (0, 9), (9, 10), (10, 11), (11, 12),
+        # Ring
+        (0, 13), (13, 14), (14, 15), (15, 16),
+        # Pinky
+        (0, 17), (17, 18), (18, 19), (19, 20),
+        # Palm truss & pinch bridge
+        (5, 9), (9, 13), (13, 17), (4, 8),
+    ]
 
     try:
         while not stop_evt.is_set():  # type: ignore[attr-defined]
@@ -303,14 +316,28 @@ def _hand_worker_loop(
 
             if preview_shm is not None:
                 prev_img = cv2.resize(norm_bgr, (320, 180), interpolation=cv2.INTER_AREA)
+                # Subtle Ultron holographic cyan corner scan brackets on PiP
+                b_col = (240, 200, 35)  # BGR Cyan-Gold accent
+                for (cx0, cy0, dx0, dy0) in ((6, 6, 14, 14), (313, 6, -14, 14), (6, 173, 14, -14), (313, 173, -14, -14)):
+                    cv2.line(prev_img, (cx0, cy0), (cx0 + dx0, cy0), b_col, 1, cv2.LINE_AA)
+                    cv2.line(prev_img, (cx0, cy0), (cx0, cy0 + dy0), b_col, 1, cv2.LINE_AA)
                 for h_i, pts in enumerate(hands_out):
-                    color = (255, 220, 40) if (h_i < len(handedness_out) and handedness_out[h_i] == 1) else (80, 235, 160)
+                    is_right = h_i < len(handedness_out) and handedness_out[h_i] == 1
+                    bone_col = (255, 225, 45) if is_right else (90, 235, 175)
                     for a, b in hand_connections:
                         p1 = (int(pts[a][0] * 320), int(pts[a][1] * 180))
                         p2 = (int(pts[b][0] * 320), int(pts[b][1] * 180))
-                        cv2.line(prev_img, p1, p2, color, 1, cv2.LINE_AA)
+                        cv2.line(prev_img, p1, p2, bone_col, 1, cv2.LINE_AA)
+                    for j_idx, lm in enumerate(pts[:21]):
+                        jx, jy = int(lm[0] * 320), int(lm[1] * 180)
+                        if j_idx in (4, 8, 12, 16, 20):
+                            cv2.circle(prev_img, (jx, jy), 3, (0, 210, 255), -1, cv2.LINE_AA)
+                        else:
+                            cv2.circle(prev_img, (jx, jy), 2, bone_col, -1, cv2.LINE_AA)
                     kx, ky = anchors_out[h_i]
-                    cv2.circle(prev_img, (int(kx * 320), int(ky * 180)), 4, (0, 255, 255), -1)
+                    kpx, kpy = int(kx * 320), int(ky * 180)
+                    cv2.circle(prev_img, (kpx, kpy), 7, (0, 220, 255), 1, cv2.LINE_AA)
+                    cv2.circle(prev_img, (kpx, kpy), 3, (0, 255, 255), -1, cv2.LINE_AA)
                 preview_shm.write_frame(prev_img)
                 del prev_img
 

@@ -77,6 +77,8 @@ class GestureState:
     camera_index: int = 0
     camera_name: str = ""
     blender_raycast_target: str = ""
+    dial_mode: str = "auto"
+    radial_sector: int = -1
 
 
 @dataclass
@@ -103,6 +105,7 @@ class BrainState:
     opencode_active: bool = False
     opencode_tool: str = ""
     opencode_session_id: str = ""
+    pending_opencode_request: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -220,6 +223,7 @@ class StateStore:
                 last_dag_nodes=list(b.last_dag_nodes),
                 active_tasks=[dict(t) for t in b.active_tasks],
                 staged_proactive_action=dict(b.staged_proactive_action) if isinstance(b.staged_proactive_action, dict) else None,
+                pending_opencode_request=dict(b.pending_opencode_request) if isinstance(b.pending_opencode_request, dict) else None,
                 swarm_blackboard=dict(b.swarm_blackboard),
             ),
             updated_at=self._state.updated_at,
@@ -282,6 +286,10 @@ class StateStore:
             for k, v in kwargs.items():
                 if hasattr(self._state.brain, k):
                     setattr(self._state.brain, k, v)
+            if kwargs.get("staged_proactive_action") is not None and "pending_opencode_request" not in kwargs:
+                self._state.brain.pending_opencode_request = None
+            if kwargs.get("pending_opencode_request") is not None and "staged_proactive_action" not in kwargs:
+                self._state.brain.staged_proactive_action = None
             snap, obs = self._collect_notify()
         self._dispatch_observers(snap, obs)
 

@@ -81,8 +81,12 @@ class HITLAuthDialog(QDialog):
         title_label.setStyleSheet("color: #ff3344; font-weight: bold; font-size: 14px;")
         layout.addWidget(title_label)
 
-        # Action description
-        desc_label = QLabel(f"Target: {self.action_description}\nReason: {self.risk_reason}")
+        # Action description (sanitized so hidden bidi/zero-width overrides cannot spoof preview)
+        from security.action_firewall import visible_sanitized_preview
+
+        safe_desc = visible_sanitized_preview(self.action_description)
+        safe_reason = visible_sanitized_preview(self.risk_reason)
+        desc_label = QLabel(f"Target: {safe_desc}\nReason: {safe_reason}")
         desc_label.setWordWrap(True)
         desc_label.setStyleSheet("font-size: 12px; color: #cfd8dc;")
         layout.addWidget(desc_label)

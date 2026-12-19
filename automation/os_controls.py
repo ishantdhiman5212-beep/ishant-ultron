@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import subprocess
 import sys
-from typing import Any, Dict, Optional
+import time
+from typing import Any, Dict, List, Optional
 
 from automation.win32_input import win32_input
 
@@ -141,6 +143,12 @@ class OSControlsEngine:
         if act == "virtual_desktop_prev":
             ok = win32_input.send_hotkey(["ctrl", "win", "left"])
             return {"success": ok, "message": "Switched to previous virtual desktop"}
+        if act == "virtual_desktop_new":
+            ok = win32_input.send_hotkey(["ctrl", "win", "d"])
+            return {"success": ok, "message": "Created new virtual desktop"}
+        if act == "task_view":
+            ok = win32_input.send_hotkey(["win", "tab"])
+            return {"success": ok, "message": "Opened Task View"}
 
         if sys.platform == "win32" and win32_input.user32:
             hwnd = int(win32_input.user32.GetForegroundWindow())
@@ -179,6 +187,69 @@ class OSControlsEngine:
             return True
         except Exception:
             return False
+
+    @staticmethod
+    def list_open_windows(limit: int = 30) -> List[Dict[str, Any]]:
+        """Lists visible top-level external windows (`hwnd`, `exe`, `title`, `rect`, `minimized`)."""
+        if sys.platform != "win32" or not win32_input.user32:
+            return []
+        from ctypes import wintypes
+        import psutil
+
+        results: List[Dict[str, Any]] = []
+        user32 = win32_input.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd: int, _lp: int) -> bool:
+            if len(results) >= limit or not user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            pid_val = int(pid.value)
+            if not pid_val or pid_val == os.getpid():
+                return True
+            title = win32_input._safe_window_title(hwnd, pid_val)
+            exe = ""
+            try:
+                exe = psutil.Process(pid_val).name()
+            except Exception:
+                pass
+            if not title and not exe:
+                return True
+            rect = win32_input.get_window_rect(hwnd) or (0, 0, 0, 0)
+            results.append(
+                {
+                    "hwnd": int(hwnd),
+                    "exe": exe,
+                    "title": title,
+                    "rect": rect,
+                    "minimized": bool(user32.IsIconic(hwnd)),
+                }
+            )
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        return results
+
+    @staticmethod
+    def tile_windows_side_by_side(left_app: str, right_app: str) -> Dict[str, Any]:
+        """Opens/focuses two apps cleanly and tiles them 50/50 side-by-side (`Win+Left` & `Win+Right`)."""
+        from automation.app_indexer import app_indexer
+
+        r1 = app_indexer.launch_or_focus(left_app, wait_for_window=True, timeout_sec=3.0)
+        if not r1.get("success"):
+            return {"success": False, "message": f"Left app error: {r1.get('message')}"}
+        time.sleep(0.12)
+        win32_input.send_hotkey(["win", "left"])
+        time.sleep(0.12)
+        win32_input.press_key("escape")  # Close Windows Snap Assist overlay if it pops up
+
+        r2 = app_indexer.launch_or_focus(right_app, wait_for_window=True, timeout_sec=3.0)
+        if not r2.get("success"):
+            return {"success": False, "message": f"Right app error: {r2.get('message')}"}
+        time.sleep(0.12)
+        win32_input.send_hotkey(["win", "right"])
+        return {"success": True, "message": f"Tiled '{left_app}' (left) and '{right_app}' (right) side-by-side."}
 
 
 os_controls = OSControlsEngine()

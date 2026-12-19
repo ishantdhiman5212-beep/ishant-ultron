@@ -57,12 +57,15 @@ class SoMTargetOverlay(QWidget):
     def _on_som_marks(self, ev: Any) -> None:
         payload = ev.payload if hasattr(ev, "payload") else ev
         if isinstance(payload, dict):
-            self.set_marks(payload.get("marks", []))
+            ttl = int(payload.get("ttl_ms", 4000) or 4000)
+            self.set_marks(payload.get("marks", []), ttl_ms=ttl)
 
     def set_marks(self, marks: List[Dict[str, Any]], ttl_ms: int = 4000) -> None:
         self._marks = list(marks or [])
         if self._marks:
-            self._auto_hide_timer.start(ttl_ms)
+            self._auto_hide_timer.start(max(500, int(ttl_ms)))
+        else:
+            self._auto_hide_timer.stop()
         self.update()
 
     def clear_marks(self) -> None:
@@ -88,12 +91,18 @@ class SoMTargetOverlay(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(x, y, w, h, 4, 4)
 
-            badge = f"[{mid}]"
-            bx = max(0, x)
-            by = max(18, y)
+            badge = str(m.get("tag") or (f"[{mid}]" if int(mid) == 0 else str(mid)))
+            pill_w = max(24, 12 + len(badge) * 8)
+            bpos = m.get("badge_pos")
+            if isinstance(bpos, (list, tuple)) and len(bpos) == 2:
+                bx = max(0, int(bpos[0]) - pill_w // 2)
+                by = max(18, int(bpos[1]) + 9)
+            else:
+                bx = max(0, x)
+                by = max(18, y)
             p.setBrush(QBrush(pill_bg))
-            p.setPen(QPen(ring_color, 1.0))
-            p.drawRoundedRect(bx, by - 18, 34, 18, 4, 4)
+            p.setPen(QPen(ring_color, 1.2))
+            p.drawRoundedRect(bx, by - 18, pill_w, 18, 5, 5)
             p.setPen(QColor(255, 255, 255))
-            p.drawText(bx + 4, by - 4, badge)
+            p.drawText(QRect(bx, by - 18, pill_w, 18), Qt.AlignCenter, badge)
         p.end()

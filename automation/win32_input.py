@@ -137,6 +137,8 @@ VK_MAP: Dict[str, int] = {
     "f5": 0x74,
     "f11": 0x7A,
     "f12": 0x7B,
+    "printscreen": 0x2C,
+    "prtsc": 0x2C,
     "~": VK_OEM_3,
     "`": VK_OEM_3,
     "tilde": VK_OEM_3,
@@ -144,6 +146,9 @@ VK_MAP: Dict[str, int] = {
     "-": VK_OEM_MINUS,
     "minus": VK_OEM_MINUS,
     "oem_minus": VK_OEM_MINUS,
+    "=": 0xBB,
+    "equal": 0xBB,
+    "plus": 0xBB,
     ".": VK_OEM_PERIOD,
     "period": VK_OEM_PERIOD,
     "oem_period": VK_OEM_PERIOD,
@@ -536,6 +541,82 @@ class Win32InputInjector:
 
         ok = self.click_at(target_x, target_y, button=button, double=double)
         telemetry.record_ms("ballistic_click_ms", (time.perf_counter_ns() - t0) / 1_000_000.0)
+        return ok
+
+    def borrow_pointer_and_click(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: str = "left",
+        double: bool = False,
+        duration_ms: Optional[int] = 65,
+        restore_pointer: bool = True,
+        expected_hwnd: Optional[int] = None,
+        guard_duplicates: bool = True,
+    ) -> bool:
+        """
+        OpenSky Pointer-Borrow Pattern:
+        1. Waits cleanly if user is physically holding a mouse button (never interrupts a drag).
+        2. Checks Duplicate-Click Circuit Breaker against unchanged local screen patch.
+        3. Records `home` pointer position, glides to `(x, y)` with HWND guard, clicks once,
+        4. Restores physical pointer cleanly back to `home` (+ any small user drift <= 200px).
+        """
+        from automation.input_stability_guard import input_stability_guard
+
+        target_x, target_y = int(x), int(y)
+        for _ in range(30):
+            if not input_stability_guard.is_mouse_button_pressed():
+                break
+            time.sleep(0.015)
+        else:
+            logger.warning("borrow_pointer_and_click aborted: user is physically pressing mouse.")
+            return False
+
+        fg_hwnd = int(expected_hwnd or (self.get_foreground_info().get("hwnd") or 0))
+        before_digest = input_stability_guard.capture_local_patch_digest(target_x, target_y) if guard_duplicates else None
+        if guard_duplicates:
+            allowed, reason = input_stability_guard.check_repeat_click_allowed(
+                "double_click" if double else f"{button}_click",
+                target_x,
+                target_y,
+                hwnd=fg_hwnd,
+                patch_digest=before_digest,
+            )
+            if not allowed:
+                logger.warning("Duplicate click blocked: %s", reason)
+                return False
+
+        home_x, home_y = self.get_cursor_pos()
+        ok = False
+        try:
+            ok = self.ballistic_move_and_click(
+                target_x,
+                target_y,
+                duration_ms=duration_ms,
+                button=button,
+                double=double,
+                expected_hwnd=expected_hwnd,
+            )
+            if ok and guard_duplicates:
+                time.sleep(0.03)
+                after_digest = input_stability_guard.capture_local_patch_digest(target_x, target_y)
+                input_stability_guard.record_post_click_effect(
+                    "double_click" if double else f"{button}_click",
+                    target_x,
+                    target_y,
+                    hwnd=fg_hwnd,
+                    before_digest=before_digest,
+                    after_digest=after_digest,
+                )
+        finally:
+            if restore_pointer and ok:
+                cur_x, cur_y = self.get_cursor_pos()
+                dx = cur_x - target_x
+                dy = cur_y - target_y
+                if math.hypot(dx, dy) > 200.0 or (cur_x == home_x and cur_y == home_y):
+                    dx, dy = 0, 0
+                self._send_mouse_abs(int(home_x + dx), int(home_y + dy))
         return ok
 
     def drag_and_drop(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 180) -> bool:
@@ -1116,11 +1197,10 @@ class Win32InputInjector:
             time.sleep(0.015)
         return None
 
-    def set_clipboard_text(self, text: str) -> bool:
-        """Writes CF_UNICODETEXT atomically to the Win32 clipboard without third-party dependencies."""
-        if sys.platform != "win32" or not self.user32 or not self.kernel32:
+    def _write_clipboard_bytes(self, cf_format: int, payload: bytes) -> bool:
+        """Atomically writes raw bytes into Win32 clipboard under `cf_format`."""
+        if sys.platform != "win32" or not self.user32 or not self.kernel32 or not payload:
             return False
-        cf_unicode = 13
         gmem_moveable = 0x0002
         user32 = self.user32
         kernel32 = self.kernel32
@@ -1135,22 +1215,21 @@ class Win32InputInjector:
         user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
         user32.SetClipboardData.restype = ctypes.c_void_p
 
-        encoded = (str(text) + "\0").encode("utf-16-le")
         for _ in range(6):
             if user32.OpenClipboard(None):
                 h_mem = None
                 try:
                     user32.EmptyClipboard()
-                    h_mem = kernel32.GlobalAlloc(gmem_moveable, len(encoded))
+                    h_mem = kernel32.GlobalAlloc(gmem_moveable, len(payload))
                     if not h_mem:
                         return False
                     ptr = kernel32.GlobalLock(h_mem)
                     if not ptr:
                         kernel32.GlobalFree(h_mem)
                         return False
-                    ctypes.memmove(ptr, encoded, len(encoded))
+                    ctypes.memmove(ptr, payload, len(payload))
                     kernel32.GlobalUnlock(h_mem)
-                    res = user32.SetClipboardData(cf_unicode, h_mem)
+                    res = user32.SetClipboardData(cf_format, h_mem)
                     if not res:
                         kernel32.GlobalFree(h_mem)
                         return False
@@ -1165,25 +1244,51 @@ class Win32InputInjector:
             time.sleep(0.015)
         return False
 
+    def set_clipboard_text(self, text: str) -> bool:
+        """Writes CF_UNICODETEXT atomically to the Win32 clipboard without third-party dependencies."""
+        encoded = (str(text) + "\0").encode("utf-16-le")
+        return self._write_clipboard_bytes(13, encoded)
+
+    def set_clipboard_dib(self, dib_bytes: bytes) -> bool:
+        """Writes a CF_DIB (BITMAPINFOHEADER + pixels) image payload atomically to Windows Clipboard."""
+        return self._write_clipboard_bytes(8, dib_bytes)  # CF_DIB = 8
+
+    def get_clipboard_sequence_number(self) -> int:
+        """Returns Win32 clipboard ownership sequence counter (0 outside Win32 or unavailable)."""
+        if sys.platform != "win32" or not self.user32:
+            return 0
+        try:
+            return int(self.user32.GetClipboardSequenceNumber())
+        except Exception:
+            return 0
+
     def paste_text_preserve_clipboard(self, text: str, restore_delay_s: float = 0.08) -> bool:
         """
         Atomically pastes arbitrary multiline text via Ctrl+V while preserving the user's
-        prior clipboard text afterwards. Much faster and cleaner than char-by-char typing for essays/code.
+        prior clipboard text afterwards. Verifies Win32 `GetClipboardSequenceNumber` ownership
+        before pasting AND before restoring so a newer user copy is never overwritten.
         """
         if not text:
             return True
         prev_clip = self.get_clipboard_text()
+        seq_before = self.get_clipboard_sequence_number()
         norm = str(text).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
         if not self.set_clipboard_text(norm):
             return self.send_unicode_text(str(text))
+        seq_after_set = self.get_clipboard_sequence_number()
+        track_seq = seq_after_set != 0 and seq_after_set != seq_before
         time.sleep(0.025)
         try:
+            if track_seq and self.get_clipboard_sequence_number() != seq_after_set:
+                logger.warning("Clipboard changed externally before paste; aborting paste safely.")
+                return False
             ok = self.send_hotkey(["ctrl", "v"])
             time.sleep(max(0.03, float(restore_delay_s)))
             return ok
         finally:
             if prev_clip is not None:
-                self.set_clipboard_text(prev_clip)
+                if not track_seq or self.get_clipboard_sequence_number() == seq_after_set:
+                    self.set_clipboard_text(prev_clip)
 
     def write_multiline_text(
         self,

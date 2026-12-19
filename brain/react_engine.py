@@ -36,6 +36,7 @@ _REACT_SYS_PROMPT = (
     '{"thought":str,"phase":"PLAN|EXEC|VERIFY|CORRECT","tool":str,"args":dict,"verify_hint":str,"done":bool,"final_answer":str}\n'
     "Rules:\n"
     "- Set done=true and final_answer (warm 1-2 sentences to Ishu) ONLY AFTER verifying completion (verify_screen/read_file/run_python).\n"
+    "- NEVER invoke 'delegate_to_opencode' automatically; ONLY use OpenCode if Ishu explicitly requests OpenCode AND grants permission, otherwise ask Ishu first.\n"
     "- If a tool fails, inspect observation and self-correct with a different tool/args (never repeat the same failing call).\n"
     "- Use visual context + uia_inspect when clicking unfamiliar GUIs. No markdown wrapping, JSON only."
 )
@@ -333,6 +334,32 @@ class AutonomousReActEngine:
             obs = str(res.get("message") or res.get("stdout") or res.get("stderr") or res.get("content") or res)[:420]
             if not ok and res.get("requires_confirmation"):
                 obs = f"FIREWALL_CONFIRMATION_REQUIRED: {obs}"
+                if tool_name == "delegate_to_opencode":
+                    traces.append(
+                        ReActStepTrace(
+                            step=step_idx,
+                            phase="PLAN",
+                            thought=thought,
+                            tool=tool_name,
+                            args=args,
+                            success=False,
+                            observation=obs,
+                            duration_ms=round(tool_ms, 2),
+                        )
+                    )
+                    if tx is not None:
+                        try:
+                            tx.rollback()
+                        except Exception:
+                            pass
+                    return ReActResult(
+                        success=False,
+                        spoken_response=str(res.get("message") or "OpenCode permission is required, Ishu."),
+                        iterations=step_idx,
+                        traces=traces,
+                        error="OPENCODE_PERMISSION_REQUIRED",
+                        total_ms=round((time.perf_counter_ns() - t_start) / 1_000_000.0, 2),
+                    )
 
             traces.append(
                 ReActStepTrace(

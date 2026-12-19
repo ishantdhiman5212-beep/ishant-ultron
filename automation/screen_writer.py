@@ -443,9 +443,34 @@ class UniversalScreenWriter:
                 "written_chars": 0,
             }
 
-        # Re-assert focus immediately before input in case LLM generation took 1-3 seconds
+        # Re-assert focus & verify physical operator takeover before typing (OpenSky InputGuard)
+        try:
+            from automation.input_stability_guard import input_stability_guard
+
+            if input_stability_guard.is_mouse_button_pressed() or input_stability_guard.is_user_typing():
+                return {
+                    "success": False,
+                    "message": "Paused: operator input active before writing onto screen, Ishu.",
+                    "target": target_info,
+                    "written_chars": 0,
+                }
+        except Exception:
+            pass
+
         win32_input.focus_window(hwnd)
         time.sleep(0.03)
+        try:
+            if sys.platform == "win32" and win32_input.is_window_valid(hwnd):
+                fg_now = int((win32_input.get_foreground_info() or {}).get("hwnd") or 0)
+                if fg_now and fg_now != hwnd:
+                    return {
+                        "success": False,
+                        "message": "Paused: foreground window shifted before text could be written.",
+                        "target": target_info,
+                        "written_chars": 0,
+                    }
+        except Exception:
+            pass
 
         if clear_existing:
             win32_input.send_hotkey(["ctrl", "a"])

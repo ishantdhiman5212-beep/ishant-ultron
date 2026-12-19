@@ -6,6 +6,7 @@ Intelligently routes requests between Tier-0 Cloud (Gemini 2.5 Flash), Tier-1 Lo
 
 import os
 import re
+import ast
 import sys
 import time
 import json
@@ -214,6 +215,8 @@ class ModelRouter:
         concise: bool = True,
         extra_images: Optional[List[Path]] = None,
         prefer_deep: bool = False,
+        disable_thinking: bool = False,
+        temperature: Optional[float] = None,
     ) -> str:
         """Queries Google Gemini API with cached client for sub-second multimodal intelligence."""
         if not self.gemini_key:
@@ -251,11 +254,25 @@ class ModelRouter:
                 # Fast, high-impact concise responses: answer directly without rambling
                 active_instruction += " Keep responses direct, high-impact, bold, and within 1-2 punchy sentences so Ishu can read and hear the solution instantly."
             token_limit = max_tokens if max_tokens is not None else (85 if persona.is_anime_mode() else 75)
-            config = types.GenerateContentConfig(
-                temperature=0.30 if (concise and persona.is_anime_mode()) else 0.20,
-                max_output_tokens=token_limit,
-                system_instruction=active_instruction
+            eff_temp = (
+                float(temperature)
+                if temperature is not None
+                else (0.30 if (concise and persona.is_anime_mode()) else 0.20)
             )
+            cfg_kwargs: Dict[str, Any] = {
+                "temperature": eff_temp,
+                "max_output_tokens": token_limit,
+                "system_instruction": active_instruction,
+            }
+            if disable_thinking and hasattr(types, "ThinkingConfig"):
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
+            try:
+                config = types.GenerateContentConfig(**cfg_kwargs)
+            except Exception:
+                cfg_kwargs.pop("thinking_config", None)
+                config = types.GenerateContentConfig(**cfg_kwargs)
+
             # Route complex/vision tasks through full reasoning models, casual turns through fast lite tier
             candidates = self._select_cloud_candidates(prompt, prefer_deep=(prefer_deep or bool(all_imgs)))
             for model_cand in candidates:
@@ -268,6 +285,19 @@ class ModelRouter:
                     if response and response.text:
                         return response.text.strip()
                 except Exception as cand_exc:
+                    if disable_thinking and "thinking" in str(cand_exc).lower():
+                        try:
+                            cfg_no_think = dict(cfg_kwargs)
+                            cfg_no_think.pop("thinking_config", None)
+                            response = self._genai_client.models.generate_content(
+                                model=model_cand,
+                                contents=contents,
+                                config=types.GenerateContentConfig(**cfg_no_think),
+                            )
+                            if response and response.text:
+                                return response.text.strip()
+                        except Exception:
+                            pass
                     logger.debug("Cloud model %s candidate error: %s", model_cand, cand_exc)
                     continue
             return ""
@@ -310,31 +340,97 @@ class ModelRouter:
             )
         return ""
 
+    @staticmethod
+    def _is_valid_python_code(raw_text: str) -> bool:
+        """Validates whether LLM code output parses into non-trivial Python AST."""
+        if not raw_text:
+            return False
+        m = re.search(r"```(?:python|py)?\s*\n([\s\S]*?)```", raw_text, re.IGNORECASE)
+        code = m.group(1).strip() if m else re.sub(r"^\s*```(?:python|py)?\s*\n?", "", raw_text, flags=re.IGNORECASE).strip()
+        code = re.sub(r"\n?\s*```\s*$", "", code).strip()
+        if not code:
+            return False
+        try:
+            tree = ast.parse(code)
+            return len(tree.body) >= 1
+        except SyntaxError:
+            return False
+
     def query_code_brain(
         self,
         prompt: str,
-        max_tokens: int = 2048,
+        max_tokens: int = 8192,
         system_instruction: Optional[str] = None
     ) -> str:
-        """Unconstrained LLM call for generating complete Python/bpy scripts without 75-token truncation."""
+        """Codegen brain with thinking_budget=0, 8192 token headroom, Hydra failover, and AST validation."""
         sys_inst = system_instruction or "You are an expert 3D technical artist and Blender Python (bpy) programmer. Output clean executable code."
-        if self.gemini_key:
-            cloud_resp = self.query_gemini_multimodal(
-                prompt=prompt,
-                system_instruction=sys_inst,
-                max_tokens=max_tokens,
-                concise=False,
-                prefer_deep=True,
-            )
-            if cloud_resp:
-                return cloud_resp
+        eff_tokens = max(int(max_tokens), 8192)
+        candidates_out: List[str] = []
 
-        return self.query_ollama(
+        if self.gemini_key:
+            try:
+                cloud_resp = self.query_gemini_multimodal(
+                    prompt=prompt,
+                    system_instruction=sys_inst,
+                    max_tokens=eff_tokens,
+                    concise=False,
+                    prefer_deep=True,
+                    disable_thinking=True,
+                    temperature=0.15,
+                )
+                if cloud_resp:
+                    candidates_out.append(cloud_resp)
+                    if self._is_valid_python_code(cloud_resp):
+                        return cloud_resp
+            except TypeError:
+                # Backward compatibility with test mocks that only accept legacy signature
+                cloud_resp = self.query_gemini_multimodal(
+                    prompt=prompt,
+                    system_instruction=sys_inst,
+                    max_tokens=eff_tokens,
+                    concise=False,
+                    prefer_deep=True,
+                )
+                if cloud_resp:
+                    candidates_out.append(cloud_resp)
+                    if self._is_valid_python_code(cloud_resp):
+                        return cloud_resp
+            except Exception as exc:
+                logger.warning("Primary Gemini code brain failed (%s); failing over to HydraModelArbitrator.", exc)
+
+        # Automatic failover to HydraModelArbitrator (Groq HTTP/2 3-key pool -> Gemini 3-key pool -> Ollama)
+        try:
+            from brain.model_arbitrator import model_arbitrator
+
+            hydra_resp = model_arbitrator.generate(
+                prompt,
+                system_prompt=sys_inst,
+                json_mode=False,
+                max_tokens=eff_tokens,
+                refine_persona=False,
+                disable_thinking=True,
+                temperature=0.15,
+            )
+            hydra_txt = (getattr(hydra_resp, "text", "") or "").strip()
+            if hydra_txt:
+                candidates_out.append(hydra_txt)
+                if self._is_valid_python_code(hydra_txt):
+                    return hydra_txt
+        except Exception as exc:
+            logger.debug("Hydra codegen failover error: %s", exc)
+
+        ollama_resp = self.query_ollama(
             model_name=self.tier2_model,
             prompt=prompt,
             system_prompt=sys_inst,
             force_ram=True
         )
+        if ollama_resp:
+            candidates_out.append(ollama_resp)
+            if self._is_valid_python_code(ollama_resp):
+                return ollama_resp
+
+        return candidates_out[0] if candidates_out else ""
 
     def _build_enriched_system_prompt(self, is_anime: bool, system_instruction: Optional[str] = None) -> str:
         """Builds emotion-aware, persistent user-profile, episodic-memory + personal assistant context instruction."""

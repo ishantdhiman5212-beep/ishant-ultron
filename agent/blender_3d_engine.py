@@ -6,9 +6,11 @@ Sub-System: Agent / Multimodal Spatial 3D Synthesis + Vision-Guided Mouse/Keyboa
 
 import os
 import re
+import ast
 import json
 import time
 import logging
+import tempfile
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
 
@@ -37,7 +39,21 @@ class Blender3DEngine:
         self.last_reference_image: Optional[str] = None
         self.edit_history: List[str] = []
         self.last_script_code: str = ""
+        self.last_checkpoint_blend: str = ""
+        self.blender_architect = blender_architect
         logger.info("Blender3DEngine initialized.")
+
+    @staticmethod
+    def validate_bpy_ast(script_code: str) -> bool:
+        """Validates `import bpy` presence, clean Python AST parsing, and >=2 AST statements."""
+        code = (script_code or "").strip()
+        if not code or "import bpy" not in code:
+            return False
+        try:
+            tree = ast.parse(code)
+            return len(tree.body) >= 2
+        except SyntaxError:
+            return False
 
     def generate_3d_from_image(
         self,
@@ -116,62 +132,201 @@ class Blender3DEngine:
             logger.error("Image-to-3D synthesis error: %s", e)
             return False, f"Failed to generate 3D model from image: {str(e)}", {}
 
+    def _attempt_traceback_self_repair(self, prompt_text: str, broken_code: str, error_text: str) -> str:
+        """Attempts 1 self-healing repair pass by feeding Blender/AST traceback into `query_code_brain`."""
+        tail_err = "\n".join((error_text or "Syntax or runtime error").splitlines()[-15:])
+        repair_prompt = (
+            f"The Blender Python (bpy) script for '{prompt_text}' failed with:\n{tail_err}\n\n"
+            "Fix the script for Blender 5.3 (use `Principled BSDF` inputs `Emission Color`/`Transmission Weight`/"
+            "`Specular IOR Level`, guard `node_tree`, and avoid deprecated APIs).\n"
+            f"Broken script:\n```python\n{(broken_code or '')[:3500]}\n```\n"
+            "OUTPUT ONLY the complete repaired Python script inside ```python ... ```."
+        )
+        try:
+            repaired_raw = model_router.query_code_brain(repair_prompt, max_tokens=8192)
+            repaired = self._extract_python_code(repaired_raw)
+            if self.validate_bpy_ast(repaired):
+                return self.blender_architect.inject_studio_preamble_if_needed(repaired, prompt_text)
+        except Exception as exc:
+            logger.debug("Self-repair attempt skipped: %s", exc)
+        return ""
+
+    def _capture_2x2_viewport_webp(self) -> Optional[bytes]:
+        """Renders Front|Right|Top|Iso Workbench quadrants via socket bridge and packs a 768x768 WebP."""
+        if not blender_controller.is_socket_bridge_alive():
+            return None
+        try:
+            import cv2
+            import numpy as np
+            from agent.blender_visual_critic import BlenderVisualCritic
+
+            tmp_dir = tempfile.gettempdir()
+            stamp = int(time.time() * 1000)
+            q_paths = [os.path.join(tmp_dir, f"ultron_q{i}_{stamp}.png") for i in range(4)]
+            render_code = (
+                "import bpy, math, mathutils\n"
+                "scene = bpy.context.scene\n"
+                "orig_cam = scene.camera\n"
+                "orig_res = (scene.render.resolution_x, scene.render.resolution_y, scene.render.filepath, scene.render.image_settings.file_format)\n"
+                "meshes = [o for o in scene.objects if o.type == 'MESH' and not o.hide_render and not o.get('_ultron_cutter')]\n"
+                "xs, ys, zs = [], [], []\n"
+                "for o in meshes:\n"
+                "    for c in o.bound_box:\n"
+                "        w = o.matrix_world @ mathutils.Vector(c)\n"
+                "        xs.append(w.x); ys.append(w.y); zs.append(w.z)\n"
+                "c_pt = mathutils.Vector((0.5*(min(xs)+max(xs)), 0.5*(min(ys)+max(ys)), 0.5*(min(zs)+max(zs)))) if xs else mathutils.Vector((0,0,0.5))\n"
+                "rad = max(0.8, 0.5 * math.sqrt((max(xs)-min(xs))**2 + (max(ys)-min(ys))**2 + (max(zs)-min(zs))**2)) if xs else 1.5\n"
+                "cam_data = bpy.data.cameras.new('_Ultron_CriticCam')\n"
+                "cam_obj = bpy.data.objects.new('_Ultron_CriticCam', cam_data)\n"
+                "scene.collection.objects.link(cam_obj)\n"
+                "scene.camera = cam_obj\n"
+                "scene.render.resolution_x = 384\n"
+                "scene.render.resolution_y = 384\n"
+                "scene.render.image_settings.file_format = 'PNG'\n"
+                "d = rad * 2.9\n"
+                "views = [(0.0, -d, 0.0), (d, 0.0, 0.0), (0.0, -0.01, d), (d*0.7, -d*0.7, d*0.55)]\n"
+                f"paths = {q_paths!r}\n"
+                "for p, off in zip(paths, views):\n"
+                "    cam_obj.location = (c_pt.x + off[0], c_pt.y + off[1], c_pt.z + off[2])\n"
+                "    direction = c_pt - cam_obj.location\n"
+                "    cam_obj.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()\n"
+                "    scene.render.filepath = p\n"
+                "    bpy.ops.render.render(write_still=True)\n"
+                "bpy.data.objects.remove(cam_obj, do_unlink=True)\n"
+                "bpy.data.cameras.remove(cam_data, do_unlink=True)\n"
+                "scene.camera = orig_cam\n"
+                "scene.render.resolution_x, scene.render.resolution_y, scene.render.filepath, scene.render.image_settings.file_format = orig_res\n"
+            )
+            ok, _res = blender_controller.send_bpy_command(render_code, timeout=18.0)
+            if not ok:
+                return None
+            quads = []
+            for qp in q_paths:
+                if os.path.exists(qp):
+                    img = cv2.imread(qp)
+                    if img is not None:
+                        quads.append(img)
+                    try:
+                        os.unlink(qp)
+                    except Exception:
+                        pass
+            if len(quads) >= 4:
+                return BlenderVisualCritic.compose_2x2_viewport_webp(quads, size_each=384)
+        except Exception as exc:
+            logger.debug("2x2 viewport capture skipped: %s", exc)
+        return None
+
+    def _save_recovery_checkpoint(self) -> str:
+        """Atomically saves a recovery `.blend` checkpoint from active GUI session via socket."""
+        ckpt_path = os.path.join(tempfile.gettempdir(), "ultron_last_scene_checkpoint.blend")
+        if not blender_controller.is_socket_bridge_alive():
+            return ""
+        try:
+            ok, _res = blender_controller.send_bpy_command(
+                f"import bpy\nbpy.ops.wm.save_as_mainfile(filepath=r'{ckpt_path}', copy=True)\n",
+                timeout=8.0,
+            )
+            if ok and os.path.exists(ckpt_path):
+                self.last_checkpoint_blend = ckpt_path
+                return ckpt_path
+        except Exception as exc:
+            logger.debug("Recovery .blend checkpoint skipped: %s", exc)
+        return ""
+
     def create_3d_from_prompt(
         self,
-        prompt_text: str,
-        auto_refine: bool = False
+        prompt_text: str = "",
+        auto_refine: bool = False,
+        *,
+        prompt: Optional[str] = None,
+        in_background: bool = False,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Creates a 3D model in Blender from a conversational text directive,
-        and optionally refines it live via mouse & keyboard.
+        runs AST + headless smoke validation with 1 self-repair pass before GUI launch,
+        runs closed-loop Geometric+Visual Critic, and saves a recovery `.blend` checkpoint.
         """
-        logger.info("Generating 3D model from prompt: %s", prompt_text)
+        goal_text = (prompt if prompt is not None else prompt_text) or "Custom 3D Model"
+        logger.info("Generating 3D model from prompt: %s", goal_text)
 
         system_prompt = (
-            "You are an expert 3D modeler and Blender Python (bpy) engineer.\n"
-            f"The user wants you to create: '{prompt_text}'.\n\n"
+            "You are an expert 3D modeler and Blender Python (bpy) engineer targeting Blender 5.3.\n"
+            f"The user wants you to create: '{goal_text}'.\n\n"
             "Generate a complete, fully functional, standalone Blender Python (bpy) script that:\n"
             "1. Imports bpy, math, bmesh.\n"
             "2. Clears default scene objects.\n"
             "3. Constructs the 3D model with clean geometry, proper proportions, and compound shapes.\n"
             "4. Applies bevel, subdivision surface, or solidify modifiers for a professional finish.\n"
             "5. Sets smooth shading.\n"
-            "6. Configures rich Principled BSDF materials (colors, metallic sheen, roughness, and glowing emissive accents).\n"
-            "7. Adds a 3-point studio lighting rig and a camera nicely framed.\n"
+            "6. Configures rich Principled BSDF materials using `Emission Color`, `Transmission Weight`, `Specular IOR Level`, and `getattr(mat, 'node_tree', None)` instead of deprecated `mat.use_nodes = True`.\n"
+            "7. Adds a 3-point studio lighting rig and a camera nicely framed, leaving the main MESH active.\n"
             "8. Switches 3D viewport shading to Material Preview.\n\n"
-            "OUTPUT ONLY the Python code in ```python ... ``` block."
+            "OUTPUT ONLY the Python code inside a closed ```python ... ``` block."
         )
 
         try:
-            response_text = model_router.query_code_brain(system_prompt, max_tokens=2400)
-            script_code = self._extract_python_code(response_text)
+            response_text = model_router.query_code_brain(system_prompt, max_tokens=8192)
+            extracted_code = self._extract_python_code(response_text)
+            from_llm = self.validate_bpy_ast(extracted_code)
 
-            if not script_code or "import bpy" not in script_code:
-                script_code = self._build_fallback_procedural_script(prompt_text)
+            if not from_llm and response_text and response_text.strip():
+                repaired = self._attempt_traceback_self_repair(goal_text, response_text, "Truncated or invalid Python AST")
+                if self.validate_bpy_ast(repaired):
+                    script_code = repaired
+                    from_llm = True
+                else:
+                    script_code = self._build_fallback_procedural_script(goal_text)
+            elif not from_llm:
+                script_code = self._build_fallback_procedural_script(goal_text)
             else:
-                script_code = blender_architect.inject_studio_preamble_if_needed(script_code, prompt_text)
+                script_code = self.blender_architect.inject_studio_preamble_if_needed(extracted_code, goal_text)
+
+            # Fast headless dry-run validation for LLM-generated scripts before opening GUI window
+            if from_llm and not in_background:
+                smoke_ok, smoke_msg, _smoke_meta = blender_controller.execute_bpy_script(
+                    script_code, in_background=True, timeout=25.0
+                )
+                if not smoke_ok:
+                    logger.warning("LLM bpy smoke validation failed (%s); attempting 1 self-repair pass...", smoke_msg)
+                    repaired = self._attempt_traceback_self_repair(goal_text, script_code, smoke_msg)
+                    if repaired:
+                        re_ok, _re_msg, _ = blender_controller.execute_bpy_script(
+                            repaired, in_background=True, timeout=25.0
+                        )
+                        if re_ok:
+                            script_code = repaired
+                        else:
+                            script_code = self._build_fallback_procedural_script(goal_text)
+                    else:
+                        script_code = self._build_fallback_procedural_script(goal_text)
 
             self.last_script_code = script_code
             self.session_active = True
             self.current_model_name = "Custom_3D_Model"
-            self.last_prompt_goal = prompt_text
-            self.edit_history = [f"Created from prompt: {prompt_text}"]
+            self.last_prompt_goal = goal_text
+            self.edit_history = [f"Created from prompt: {goal_text}"]
 
-            ok, msg, metadata = blender_controller.execute_bpy_script(script_code, in_background=False)
+            ok, msg, metadata = blender_controller.execute_bpy_script(script_code, in_background=in_background)
             if not ok:
                 return False, f"Could not create 3D model: {msg}", metadata
 
-            critic_passes = self._run_visual_critic_loop(prompt_text, max_passes=2)
+            critic_passes = self._run_visual_critic_loop(goal_text, max_passes=2)
             if critic_passes:
                 metadata = {**metadata, "critic_patches": critic_passes}
 
-            if auto_refine:
-                ref_ok, ref_msg = self.refine_model_with_mouse_keyboard(goal=prompt_text, max_steps=4)
+            if not in_background:
+                ckpt = self._save_recovery_checkpoint()
+                if ckpt:
+                    metadata = {**metadata, "checkpoint_blend": ckpt}
+
+            if auto_refine and not in_background:
+                ref_ok, ref_msg = self.refine_model_with_mouse_keyboard(goal=goal_text, max_steps=4)
+                self._save_recovery_checkpoint()
                 return True, (
-                    f"I created the 3D model for '{prompt_text}' and refined it with keyboard & mouse ({ref_msg}), Ishu."
+                    f"I created the 3D model for '{goal_text}' and refined it with keyboard & mouse ({ref_msg}), Ishu."
                 ), {**metadata, "refined": ref_ok}
 
-            return True, f"I have generated the 3D model for '{prompt_text}' and opened it in Blender, Ishu!", metadata
+            return True, f"I have generated the 3D model for '{goal_text}' and opened it in Blender, Ishu!", metadata
 
         except Exception as e:
             logger.error("Text-to-3D synthesis error: %s", e)
@@ -184,7 +339,10 @@ class Blender3DEngine:
             from agent.blender_visual_critic import blender_visual_critic
 
             for _ in range(max(1, int(max_passes))):
-                critique = blender_visual_critic.critique_and_repair(goal, allow_vlm=True)
+                composite_webp = self._capture_2x2_viewport_webp()
+                critique = blender_visual_critic.critique_and_repair(
+                    goal, composite_webp=composite_webp, allow_vlm=True
+                )
                 if critique.get("passed", True):
                     break
                 patch_code = str(critique.get("patch_code") or "").strip()
@@ -216,6 +374,21 @@ class Blender3DEngine:
         if not blender_controller.focus_blender():
             if not blender_controller.wait_for_blender_window(timeout=6.0):
                 return False, "No active Blender window found to refine, Ishu."
+
+        # Defensive mesh-selection guard so hotkeys never target Studio_Rim_Light / Camera / Empty
+        if blender_controller.is_socket_bridge_alive():
+            blender_controller.send_bpy_command(
+                "import bpy\n"
+                "ao = bpy.context.view_layer.objects.active\n"
+                "if ao is None or ao.type != 'MESH' or ao.get('_ultron_cutter'):\n"
+                "    ms = [o for o in bpy.context.scene.objects if o.type == 'MESH' and not o.hide_render and not o.get('_ultron_cutter')]\n"
+                "    if ms:\n"
+                "        best = max(ms, key=lambda o: (1000.0 if any(k in o.name.lower() for k in ('hull','primary','body','chassis','blade','dome','shell')) else 0.0) + float(o.dimensions.length))\n"
+                "        for o in bpy.context.scene.objects: o.select_set(False)\n"
+                "        best.select_set(True)\n"
+                "        bpy.context.view_layer.objects.active = best\n",
+                timeout=3.0,
+            )
 
         target_goal = goal or self.last_prompt_goal or "Make the 3D model look smooth, detailed, and realistic"
         ref_img = reference_image_path or self.last_reference_image
@@ -561,7 +734,7 @@ class Blender3DEngine:
         return str(Path.home() / "Desktop")
 
     def export_model(self, fmt: str = "gltf", output_path: Optional[str] = None) -> Tuple[bool, str]:
-        """Exports the active 3D model to GLTF, OBJ, or FBX."""
+        """Exports the active 3D model to GLTF, OBJ, or FBX (live socket session first, preserving all edits)."""
         fmt_clean = fmt.lower().strip().replace(".", "")
         desktop_dir = self._resolve_desktop_dir()
         if not output_path:
@@ -577,9 +750,7 @@ class Blender3DEngine:
         else:
             return False, f"Unsupported 3D export format: {fmt}"
 
-        base_prefix = f"{self.last_script_code}\n\n" if self.last_script_code else ""
-        script = (
-            f"{base_prefix}"
+        export_body = (
             "import bpy\n"
             "try:\n"
             f"    {export_cmd}\n"
@@ -588,25 +759,70 @@ class Blender3DEngine:
             "    print(f'Export FAILED: {e}')\n"
         )
 
+        # 1. Priority: Export directly from the live open Blender GUI session (preserves refinements)
+        if blender_controller.is_socket_bridge_alive():
+            sock_ok, sock_res = blender_controller.send_bpy_command(export_body, timeout=20.0)
+            if sock_ok and os.path.exists(output_path):
+                return True, f"Successfully exported live 3D model to {output_path}, Ishu!"
+            logger.debug("Live socket export attempt did not produce file (%s); falling back.", sock_res)
+
+        # 2. Fallback: Headless replay from saved checkpoint `.blend` or `last_script_code`
+        if self.last_checkpoint_blend and os.path.exists(self.last_checkpoint_blend):
+            base_prefix = f"import bpy\nbpy.ops.wm.open_mainfile(filepath=r'{self.last_checkpoint_blend}')\n\n"
+        else:
+            base_prefix = f"{self.last_script_code}\n\n" if self.last_script_code else ""
+
+        script = f"{base_prefix}{export_body}"
         ok, msg, _ = blender_controller.execute_bpy_script(script, in_background=True)
         if ok and os.path.exists(output_path):
             return True, f"Successfully exported 3D model to {output_path}, Ishu!"
         return False, f"Export operation failed: {msg}"
 
-    def _extract_python_code(self, text: str) -> str:
-        """Extracts code block from model response."""
-        if not text:
+    def _extract_python_code(self, raw_text: str) -> str:
+        """Extracts fenced or truncated Python/bpy code cleanly with a 3-line trailing AST salvage loop."""
+        if not raw_text:
             return ""
-        match = re.search(r"```(?:python)?\s*([\s\S]*?)\s*```", text)
+        text = str(raw_text).strip()
+
+        # 1. Closed ```python ... ``` or ``` ... ``` block
+        match = re.search(r"```(?:python|py)?\s*\n?([\s\S]*?)```", text, re.IGNORECASE)
         if match:
-            return match.group(1).strip()
-        if "import bpy" in text:
-            return text.strip()
-        return ""
+            code = match.group(1).strip()
+        else:
+            # 2. Handle unclosed truncated ```python fence cleanly (strip opening & stray backticks)
+            unclosed = re.match(r"^\s*```(?:python|py)?\s*\n([\s\S]*)$", text, re.IGNORECASE)
+            if unclosed:
+                code = unclosed.group(1).strip()
+            else:
+                code = text
+            code = "\n".join(
+                ln for ln in code.splitlines() if not re.match(r"^\s*```(?:python|py)?\s*$", ln, re.IGNORECASE)
+            ).strip()
+
+        if not code:
+            return ""
+
+        # 3. 3-line trailing AST salvage loop for mid-line LLM token cutoffs
+        try:
+            ast.parse(code)
+            return code
+        except SyntaxError:
+            lines = code.splitlines()
+            for _ in range(min(3, max(0, len(lines) - 1))):
+                lines.pop()
+                candidate = "\n".join(lines).strip()
+                if not candidate:
+                    break
+                try:
+                    ast.parse(candidate)
+                    return candidate
+                except SyntaxError:
+                    continue
+        return code if "import bpy" in code else ""
 
     def _build_fallback_procedural_script(self, name: str) -> str:
         """Compiles a studio-grade hierarchical procedural 3D asset via `ProceduralAssetArchitect`."""
-        return blender_architect.compile_bpy_script(name)
+        return self.blender_architect.compile_bpy_script(name)
 
 
 # Singleton instance

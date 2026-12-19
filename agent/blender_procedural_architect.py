@@ -214,10 +214,46 @@ class PBRShaderForge:
         return f'''
 _ULTRON_PBR_PRESETS = {presets_literal}
 
+def _ultron_ensure_mat_nodes(mat):
+    if getattr(mat, "node_tree", None) is None:
+        mat.use_nodes = True
+    return mat.node_tree
+
+def ultron_set_bsdf_input(bsdf, key, value):
+    aliases = {{
+        "Emission": ("Emission Color", "Emission"),
+        "Emission Color": ("Emission Color", "Emission"),
+        "Specular": ("Specular IOR Level", "Specular"),
+        "Specular IOR Level": ("Specular IOR Level", "Specular"),
+        "Transmission": ("Transmission Weight", "Transmission"),
+        "Transmission Weight": ("Transmission Weight", "Transmission"),
+        "Subsurface": ("Subsurface Weight", "Subsurface"),
+        "Subsurface Weight": ("Subsurface Weight", "Subsurface"),
+        "Clearcoat": ("Coat Weight", "Clearcoat"),
+        "Coat Weight": ("Coat Weight", "Clearcoat"),
+    }}
+    for cand in aliases.get(key, (key,)):
+        if cand in bsdf.inputs:
+            bsdf.inputs[cand].default_value = value
+            return True
+    return False
+
+def ultron_set_render_engine(preferred="BLENDER_EEVEE_NEXT"):
+    try:
+        scene = bpy.context.scene
+        prop = scene.render.bl_rna.properties.get("engine")
+        valid = [it.identifier for it in prop.enum_items] if prop else []
+        for cand in (preferred, "BLENDER_EEVEE_NEXT", "BLENDER_EEVEE", "CYCLES"):
+            if not valid or cand in valid:
+                scene.render.engine = cand
+                return cand
+    except Exception:
+        pass
+    return ""
+
 def create_studio_pbr_material(name, preset="ANODIZED_TITANIUM_WEAR"):
     mat = bpy.data.materials.get(name) or bpy.data.materials.new(name=name)
-    mat.use_nodes = True
-    nt = mat.node_tree
+    nt = _ultron_ensure_mat_nodes(mat)
     nodes = nt.nodes
     links = nt.links
     nodes.clear()
@@ -371,13 +407,73 @@ def _link_obj(obj, parent=None):
         obj.parent = parent
     return obj
 
-def bmesh_chamfered_hull(name, size_xyz=(1.6, 1.2, 0.7), bevel_width=0.04, segments=2, location=(0, 0, 0), parent=None):
+def bmesh_chamfered_hull(name, size_xyz=(1.6, 1.2, 0.7), bevel_width=0.04, segments=2, location=(0, 0, 0), rotation_euler=(0, 0, 0), parent=None):
     mesh = bpy.data.meshes.new(name + "_Mesh")
     bm = bmesh.new()
     bmesh.ops.create_cube(bm, size=1.0)
     sx, sy, sz = float(size_xyz[0]), float(size_xyz[1]), float(size_xyz[2])
     bmesh.ops.scale(bm, vec=(sx, sy, sz), verts=bm.verts)
     bmesh.ops.bevel(bm, geom=list(bm.edges), offset=float(bevel_width), segments=int(segments), affect='EDGES', clamp_overlap=True)
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = location
+    obj.rotation_euler = rotation_euler
+    _link_obj(obj, parent=parent)
+    return obj
+
+def bmesh_cylinder_part(name, radius=0.35, depth=0.4, vertices=24, bevel_width=0.01, location=(0, 0, 0), rotation_euler=(0, 0, 0), parent=None):
+    mesh = bpy.data.meshes.new(name + "_Mesh")
+    bm = bmesh.new()
+    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=int(vertices), radius1=float(radius), radius2=float(radius), depth=float(depth))
+    if bevel_width > 0.0:
+        bmesh.ops.bevel(bm, geom=list(bm.edges), offset=float(bevel_width), segments=2, affect='EDGES', clamp_overlap=True)
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = location
+    obj.rotation_euler = rotation_euler
+    _link_obj(obj, parent=parent)
+    return obj
+
+def bmesh_cone_part(name, radius1=0.4, radius2=0.06, depth=0.9, vertices=24, location=(0, 0, 0), rotation_euler=(0, 0, 0), parent=None):
+    mesh = bpy.data.meshes.new(name + "_Mesh")
+    bm = bmesh.new()
+    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=int(vertices), radius1=float(radius1), radius2=float(radius2), depth=float(depth))
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = location
+    obj.rotation_euler = rotation_euler
+    _link_obj(obj, parent=parent)
+    return obj
+
+def bmesh_organic_shell(name, size_xyz=(1.0, 1.4, 0.85), segments=20, ring_count=12, location=(0, 0, 0), rotation_euler=(0, 0, 0), parent=None):
+    mesh = bpy.data.meshes.new(name + "_Mesh")
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=int(segments), v_segments=int(ring_count), radius=0.5)
+    bmesh.ops.scale(bm, vec=(float(size_xyz[0]), float(size_xyz[1]), float(size_xyz[2])), verts=bm.verts)
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = location
+    obj.rotation_euler = rotation_euler
+    _link_obj(obj, parent=parent)
+    return obj
+
+def bmesh_terrain_grid(name, size=10.0, cuts=24, amplitude=0.55, location=(0, 0, 0), parent=None):
+    mesh = bpy.data.meshes.new(name + "_Mesh")
+    bm = bmesh.new()
+    bmesh.ops.create_grid(bm, x_segments=int(cuts), y_segments=int(cuts), size=float(size) * 0.5)
+    for v in bm.verts:
+        r_dist = math.hypot(v.co.x, v.co.y)
+        ridge = math.sin(v.co.x * 0.85) * math.cos(v.co.y * 0.85) * float(amplitude)
+        bowl = max(0.0, (r_dist - float(size) * 0.18)) * 0.14
+        v.co.z = max(0.0, ridge + bowl + 0.15 * float(amplitude))
     bm.normal_update()
     bm.to_mesh(mesh)
     bm.free()
@@ -485,7 +581,36 @@ def apply_studio_modifier_stack(obj, *, mirror_x=True, solidify_thickness=None, 
     return obj
 
 def setup_studio_cinematic_rig(target_objs=None):
-    meshes = list(target_objs or [o for o in bpy.context.scene.objects if o.type == 'MESH' and not o.hide_render])
+    meshes = list(target_objs or [o for o in bpy.context.scene.objects if o.type == 'MESH' and not o.hide_render and not o.get('_ultron_cutter')])
+    if not meshes:
+        meshes = [o for o in bpy.context.scene.objects if o.type == 'MESH' and not o.hide_render]
+
+    primary_mesh = None
+    best_score = -1.0
+    for o in meshes:
+        nl = o.name.lower()
+        name_bonus = 1000.0 if any(k in nl for k in ("hull", "primary", "body", "chassis", "blade", "dome", "shell", "fuselage", "terrain")) else 0.0
+        diag = (o.dimensions.x ** 2 + o.dimensions.y ** 2 + o.dimensions.z ** 2) ** 0.5
+        sc = name_bonus + float(diag)
+        if sc > best_score:
+            best_score = sc
+            primary_mesh = o
+
+    # Ground-plane contact enforcement: snap assembled asset so min_z == 0.0
+    if meshes:
+        bpy.context.view_layer.update()
+        zs_pre = []
+        for o in meshes:
+            for c in o.bound_box:
+                zs_pre.append((o.matrix_world @ mathutils.Vector(c)).z)
+        if zs_pre:
+            min_z_world = min(zs_pre)
+            if abs(min_z_world) > 1e-4:
+                roots = [o for o in bpy.context.scene.objects if o.parent is None and o.type not in ('CAMERA', 'LIGHT')]
+                for rt in roots:
+                    rt.location.z -= min_z_world
+                bpy.context.view_layer.update()
+
     if not meshes:
         center = (0.0, 0.0, 0.5)
         r = 1.5
@@ -541,15 +666,30 @@ def setup_studio_cinematic_rig(target_objs=None):
         ltr.target = target_empty
         ltr.track_axis = 'TRACK_NEGATIVE_Z'
         ltr.up_axis = 'UP_Y'
+
+    ultron_set_render_engine()
+
+    # Ensure primary hull MESH (never Studio_Rim_Light) is selected & active for downstream hotkeys
+    for _obj in bpy.context.scene.objects:
+        try:
+            _obj.select_set(False)
+        except Exception:
+            pass
+    if primary_mesh is not None:
+        try:
+            primary_mesh.select_set(True)
+        except Exception:
+            pass
+        bpy.context.view_layer.objects.active = primary_mesh
 '''
 
     def compile_prompt_blueprint(self, prompt: str) -> SceneGraphBlueprint:
-        """Decomposes a prompt into a multi-tier hierarchical SceneGraphBlueprint."""
+        """Decomposes a prompt into one of 8 studio hierarchical SceneGraphBlueprints."""
         low = (prompt or "").lower()
         clean_root = re.sub(r"[^A-Za-z0-9_]+", "_", (prompt or "Ultron_Asset").strip())[:24].strip("_") or "Ultron_Asset"
         root_name = f"Root_{clean_root}"
 
-        if any(k in low for k in ("villa", "house", "building", "architect", "tower", "pavilion")):
+        if any(k in low for k in ("villa", "house", "building", "architect", "tower", "pavilion", "mansion", "castle")):
             cat = "architecture"
             comps = [
                 ComponentNode(root_name, "root", "empty", None, (0.0, 0.0, 0.0), (8.0, 6.0, 5.5), "ARCHITECTURAL_CONCRETE_PBR"),
@@ -557,15 +697,68 @@ def setup_studio_cinematic_rig(target_objs=None):
                 ComponentNode("Window_Cutters", "cutter", "chamfered_hull", root_name, (0.0, -2.5, 1.5), (5.2, 1.2, 1.8), "FROSTED_ARCH_GLASS"),
                 ComponentNode("Glazed_Facade_Pane", "subassembly", "chamfered_hull", root_name, (0.0, -2.55, 1.5), (5.1, 0.08, 1.75), "FROSTED_ARCH_GLASS", default_hard_surface_stack(mirror_x=False, bevel_width=0.008)),
                 ComponentNode("Upper_Deck_Cantilever", "detail", "chamfered_hull", root_name, (0.6, 0.2, 3.3), (6.4, 4.8, 0.28), "ANODIZED_TITANIUM_WEAR", default_hard_surface_stack(mirror_x=False, bevel_width=0.015)),
+                ComponentNode("Portico_Column_Left", "detail", "cylinder", root_name, (-2.6, -2.95, 1.5), (0.28, 0.28, 3.0), "ANODIZED_TITANIUM_WEAR", default_hard_surface_stack(mirror_x=True, bevel_width=0.008)),
             ]
-        elif any(k in low for k in ("katana", "sword", "blade", "rifle", "weapon", "sabre")):
+        elif any(k in low for k in ("katana", "sword", "blade", "rifle", "weapon", "sabre", "gun", "axe", "hammer")):
             cat = "weapon"
             comps = [
                 ComponentNode(root_name, "root", "empty", None, (0.0, 0.0, 0.0), (2.2, 0.3, 0.4), "ANODIZED_TITANIUM_WEAR"),
                 ComponentNode("Katana_Monosteel_Blade", "hull", "chamfered_hull", root_name, (0.0, 0.0, 0.8), (0.04, 1.65, 0.09), "ANODIZED_TITANIUM_WEAR", default_hard_surface_stack(mirror_x=True, bevel_width=0.006)),
                 ComponentNode("Tsuba_Guard_Ring", "subassembly", "radial_array", root_name, (0.0, -0.78, 0.8), (0.22, 0.04, 0.22), "GOLD_CIRCUIT_TRACE", default_hard_surface_stack(mirror_x=True, bevel_width=0.008)),
                 ComponentNode("Tsuka_Carbon_Grip", "subassembly", "chamfered_hull", root_name, (0.0, -1.02, 0.8), (0.055, 0.42, 0.075), "BRUSHED_CARBON_FIBER", default_hard_surface_stack(mirror_x=True, bevel_width=0.01)),
+                ComponentNode("Pommel_Core_Cap", "detail", "cylinder", root_name, (0.0, -1.26, 0.8), (0.09, 0.09, 0.09), "GOLD_CIRCUIT_TRACE", default_hard_surface_stack(mirror_x=False, bevel_width=0.004), extra={"rot": (1.5708, 0.0, 0.0)}),
                 ComponentNode("Energy_Conduit_Cables", "detail", "cable_bundle", root_name, (0.0, -0.78, 0.8), (0.03, 0.65, 0.03), "NEON_PLASMA_EMISSION"),
+            ]
+        elif any(k in low for k in ("helmet", "mask", "visor", "iron man", "cowl", "headgear")):
+            cat = "prop_helmet"
+            comps = [
+                ComponentNode(root_name, "root", "empty", None, (0.0, 0.0, 0.0), (1.1, 1.2, 1.2), "ANODIZED_TITANIUM_WEAR"),
+                ComponentNode("Helmet_Cranium_Dome", "hull", "organic_shell", root_name, (0.0, 0.0, 0.72), (0.86, 0.96, 0.88), "ANODIZED_TITANIUM_WEAR", default_hard_surface_stack(mirror_x=True, solidify_thickness=0.03, cutter_name="Helmet_Visor_Cutter", bevel_width=0.01)),
+                ComponentNode("Helmet_Visor_Cutter", "cutter", "chamfered_hull", root_name, (0.0, -0.44, 0.72), (0.64, 0.36, 0.28), "ANODIZED_TITANIUM_WEAR"),
+                ComponentNode("Helmet_Emissive_Visor", "subassembly", "chamfered_hull", root_name, (0.0, -0.40, 0.72), (0.58, 0.14, 0.20), "NEON_PLASMA_EMISSION", default_hard_surface_stack(mirror_x=True, bevel_width=0.008)),
+                ComponentNode("Helmet_Jaw_Guard", "subassembly", "chamfered_hull", root_name, (0.0, -0.28, 0.36), (0.68, 0.62, 0.32), "BRUSHED_CARBON_FIBER", default_hard_surface_stack(mirror_x=True, bevel_width=0.012)),
+                ComponentNode("Ear_Comms_Pod", "detail", "cylinder", root_name, (0.46, 0.0, 0.66), (0.24, 0.24, 0.14), "GOLD_CIRCUIT_TRACE", default_hard_surface_stack(mirror_x=True, bevel_width=0.006), extra={"rot": (0.0, 1.5708, 0.0)}),
+            ]
+        elif any(k in low for k in ("car", "supercar", "sports car", "vehicle", "truck", "coupe", "rover", "motorcycle", "tank")):
+            cat = "vehicle"
+            comps = [
+                ComponentNode(root_name, "root", "empty", None, (0.0, 0.0, 0.0), (2.2, 4.4, 1.3), "ANODIZED_TITANIUM_WEAR"),
+                ComponentNode("Vehicle_Aero_Chassis", "hull", "panel_inset", root_name, (0.0, 0.0, 0.56), (1.84, 4.15, 0.58), "ANODIZED_TITANIUM_WEAR", default_hard_surface_stack(mirror_x=True, cutter_name="Wheel_Arch_Cutter", bevel_width=0.025)),
+                ComponentNode("Wheel_Arch_Cutter", "cutter", "cylinder", root_name, (0.86, 1.32, 0.38), (0.88, 0.88, 0.45), "BRUSHED_CARBON_FIBER", extra={"rot": (0.0, 1.5708, 0.0)}),
+                ComponentNode("Cockpit_Glass_Canopy", "subassembly", "chamfered_hull", root_name, (0.0, -0.15, 0.96), (1.36, 1.85, 0.42), "FROSTED_ARCH_GLASS", default_hard_surface_stack(mirror_x=True, bevel_width=0.04, subsurf_levels=1)),
+                ComponentNode("Front_Wheel_Tire", "subassembly", "cylinder", root_name, (0.88, 1.32, 0.36), (0.72, 0.72, 0.28), "BRUSHED_CARBON_FIBER", default_hard_surface_stack(mirror_x=True, bevel_width=0.015), extra={"rot": (0.0, 1.5708, 0.0)}),
+                ComponentNode("Rear_Wheel_Tire", "subassembly", "cylinder", root_name, (0.88, -1.32, 0.36), (0.76, 0.76, 0.32), "BRUSHED_CARBON_FIBER", default_hard_surface_stack(mirror_x=True, bevel_width=0.015), extra={"rot": (0.0, 1.5708, 0.0)}),
+                ComponentNode("Rear_Wing_Spoiler", "detail", "chamfered_hull", root_name, (0.0, -1.96, 1.02), (1.76, 0.36, 0.07), "BRUSHED_CARBON_FIBER", default_hard_surface_stack(mirror_x=False, bevel_width=0.008)),
+                ComponentNode("Headlight_Plasma_Bar", "detail", "chamfered_hull", root_name, (0.62, 2.05, 0.56), (0.36, 0.08, 0.09), "NEON_PLASMA_EMISSION", default_hard_surface_stack(mirror_x=True, bevel_width=0.005)),
+            ]
+        elif any(k in low for k in ("rocket", "spaceship", "spacecraft", "jet", "airplane", "fighter", "shuttle", "missile")) or ("drone" in low and "mech" not in low):
+            cat = "aerospace"
+            comps = [
+                ComponentNode(root_name, "root", "empty", None, (0.0, 0.0, 0.0), (2.4, 2.4, 4.4), "ANODIZED_TITANIUM_WEAR"),
+                ComponentNode("Aerospace_Primary_Fuselage", "hull", "cylinder", root_name, (0.0, 0.0, 1.65), (0.96, 0.96, 2.4), "ANODIZED_TITANIUM_WEAR", default_hard_surface_stack(mirror_x=False, bevel_width=0.015)),
+                ComponentNode("Nosecone_Fairing", "subassembly", "cone", root_name, (0.0, 0.0, 3.35), (0.96, 0.04, 1.05), "BRUSHED_CARBON_FIBER", default_hard_surface_stack(mirror_x=False, bevel_width=0.008)),
+                ComponentNode("Delta_Stabilizer_Fin", "subassembly", "chamfered_hull", root_name, (0.72, 0.0, 0.72), (0.68, 0.08, 0.85), "BRUSHED_CARBON_FIBER", default_hard_surface_stack(mirror_x=True, bevel_width=0.01)),
+                ComponentNode("Thruster_Bell_Nozzle", "detail", "cone", root_name, (0.0, 0.0, 0.25), (0.28, 0.46, 0.45), "GOLD_CIRCUIT_TRACE", default_hard_surface_stack(mirror_x=False, bevel_width=0.006)),
+                ComponentNode("Plasma_Afterburner_Core", "detail", "cylinder", root_name, (0.0, 0.0, 0.14), (0.32, 0.32, 0.18), "NEON_PLASMA_EMISSION"),
+            ]
+        elif any(k in low for k in ("dragon", "creature", "monster", "dinosaur", "wolf", "beast", "character", "humanoid")):
+            cat = "organic_creature"
+            comps = [
+                ComponentNode(root_name, "root", "empty", None, (0.0, 0.0, 0.0), (2.8, 3.6, 2.0), "BRUSHED_CARBON_FIBER"),
+                ComponentNode("Creature_Torso_Body", "hull", "organic_shell", root_name, (0.0, 0.0, 1.05), (1.05, 1.85, 0.92), "BRUSHED_CARBON_FIBER", default_hard_surface_stack(mirror_x=True, bevel_width=0.01, subsurf_levels=1)),
+                ComponentNode("Creature_Cranium_Head", "subassembly", "organic_shell", root_name, (0.0, 1.25, 1.48), (0.58, 0.82, 0.54), "ANODIZED_TITANIUM_WEAR", default_hard_surface_stack(mirror_x=True, bevel_width=0.01, subsurf_levels=1)),
+                ComponentNode("Creature_Wing_Span", "subassembly", "chamfered_hull", root_name, (1.15, 0.15, 1.45), (1.55, 0.78, 0.08), "ANODIZED_TITANIUM_WEAR", default_hard_surface_stack(mirror_x=True, bevel_width=0.015, subsurf_levels=1)),
+                ComponentNode("Creature_Tail_Spine", "detail", "cone", root_name, (0.0, -1.55, 0.92), (0.36, 0.05, 1.45), "BRUSHED_CARBON_FIBER", default_hard_surface_stack(mirror_x=False, bevel_width=0.01, subsurf_levels=1), extra={"rot": (1.42, 0.0, 0.0)}),
+                ComponentNode("Creature_Optic_Eyes", "detail", "organic_shell", root_name, (0.19, 1.42, 1.56), (0.12, 0.14, 0.10), "NEON_PLASMA_EMISSION", default_hard_surface_stack(mirror_x=True, bevel_width=0.004)),
+            ]
+        elif any(k in low for k in ("terrain", "landscape", "mountain", "island", "canyon", "monolith", "planet", "environment", "world", "forest")):
+            cat = "environment"
+            comps = [
+                ComponentNode(root_name, "root", "empty", None, (0.0, 0.0, 0.0), (10.0, 10.0, 4.0), "ARCHITECTURAL_CONCRETE_PBR"),
+                ComponentNode("Terrain_Primary_Ground", "hull", "terrain_grid", root_name, (0.0, 0.0, 0.0), (10.0, 10.0, 1.2), "ARCHITECTURAL_CONCRETE_PBR", default_hard_surface_stack(mirror_x=False, bevel_width=0.005)),
+                ComponentNode("Focal_Obsidian_Monolith", "subassembly", "chamfered_hull", root_name, (0.0, 0.4, 1.85), (0.95, 0.42, 3.2), "BRUSHED_CARBON_FIBER", default_hard_surface_stack(mirror_x=False, bevel_width=0.02)),
+                ComponentNode("Crystal_Outcrop_Cluster", "detail", "cone", root_name, (2.1, -1.3, 0.95), (0.45, 0.08, 1.65), "NEON_PLASMA_EMISSION", default_hard_surface_stack(mirror_x=True, bevel_width=0.008)),
+                ComponentNode("Basin_Water_Plane", "detail", "chamfered_hull", root_name, (-1.8, -1.6, 0.18), (3.4, 2.8, 0.06), "FROSTED_ARCH_GLASS", default_hard_surface_stack(mirror_x=False, bevel_width=0.005)),
             ]
         else:
             cat = "hard_surface_mech"
@@ -621,6 +814,7 @@ def setup_studio_cinematic_rig(target_objs=None):
 
         for c in ordered_comps:
             var = re.sub(r"[^a-zA-Z0-9_]", "_", c.name).lower()
+            rot = tuple(c.extra.get("rot", (0.0, 0.0, 0.0)))
             if c.primitive == "floorplan":
                 lines.append(
                     f"{var} = architectural_floorplan_extruder({c.name!r}, width={c.size[0]}, depth={c.size[1]}, height={c.size[2]}, wall_thickness=0.22, parent=root)"
@@ -631,9 +825,26 @@ def setup_studio_cinematic_rig(target_objs=None):
                     f"procedural_cable_bundle({c.name!r}, ({sx - 0.55:.3f}, {sy - 0.15:.3f}, {sz:.3f}), ({sx + 0.55:.3f}, {sy + 0.20:.3f}, {sz + 0.14:.3f}), sag=0.16, count=3, radius=0.016, parent=root)"
                 )
                 continue
+            elif c.primitive == "cylinder":
+                rad = max(0.02, 0.5 * max(float(c.size[0]), float(c.size[1])))
+                lines.append(
+                    f"{var} = bmesh_cylinder_part({c.name!r}, radius={rad:.4f}, depth={float(c.size[2]):.4f}, vertices=28, bevel_width=0.01, location={c.location!r}, rotation_euler={rot!r}, parent=root)"
+                )
+            elif c.primitive == "cone":
+                lines.append(
+                    f"{var} = bmesh_cone_part({c.name!r}, radius1={max(0.02, 0.5 * float(c.size[0])):.4f}, radius2={max(0.015, 0.5 * float(c.size[1])):.4f}, depth={float(c.size[2]):.4f}, vertices=28, location={c.location!r}, rotation_euler={rot!r}, parent=root)"
+                )
+            elif c.primitive == "organic_shell":
+                lines.append(
+                    f"{var} = bmesh_organic_shell({c.name!r}, size_xyz={c.size!r}, segments=24, ring_count=14, location={c.location!r}, rotation_euler={rot!r}, parent=root)"
+                )
+            elif c.primitive == "terrain_grid":
+                lines.append(
+                    f"{var} = bmesh_terrain_grid({c.name!r}, size={max(float(c.size[0]), float(c.size[1])):.3f}, cuts=24, amplitude={0.45 * float(c.size[2]):.3f}, location={c.location!r}, parent=root)"
+                )
             else:
                 lines.append(
-                    f"{var} = bmesh_chamfered_hull({c.name!r}, size_xyz={c.size!r}, bevel_width={0.018 if c.tier=='hull' else 0.012}, segments=2, location={c.location!r}, parent=root)"
+                    f"{var} = bmesh_chamfered_hull({c.name!r}, size_xyz={c.size!r}, bevel_width={0.018 if c.tier=='hull' else 0.012}, segments=2, location={c.location!r}, rotation_euler={rot!r}, parent=root)"
                 )
                 if c.primitive == "panel_inset":
                     lines.append(f"bmesh_panel_inset_extrude({var}, thickness=0.04, depth=-0.02)")
@@ -652,9 +863,10 @@ def setup_studio_cinematic_rig(target_objs=None):
                         bool_cutter = re.sub(r"[^a-zA-Z0-9_]", "_", str(ms.params["cutter"])).lower()
                 mirror_x = any(ms.mod_type == "MIRROR" for ms in c.modifiers)
                 solid_t = next((ms.params.get("thickness") for ms in c.modifiers if ms.mod_type == "SOLIDIFY"), None)
+                sub_lvls = next((int(ms.params.get("levels", 0)) for ms in c.modifiers if ms.mod_type == "SUBSURF"), 0)
                 if c.primitive != "floorplan":
                     lines.append(
-                        f"apply_studio_modifier_stack({var}, mirror_x={mirror_x}, solidify_thickness={solid_t!r}, cutter_obj={bool_cutter or 'None'}, bevel_width=0.015)"
+                        f"apply_studio_modifier_stack({var}, mirror_x={mirror_x}, solidify_thickness={solid_t!r}, cutter_obj={bool_cutter or 'None'}, bevel_width=0.015, subsurf_levels={sub_lvls})"
                     )
 
         lines.extend([
@@ -671,11 +883,37 @@ def setup_studio_cinematic_rig(target_objs=None):
         ast.parse(script)
         return script
 
+    def normalize_blender5_compat(self, script_code: str) -> str:
+        """Upgrades LLM-generated bpy scripts for Blender 5.3 EEVEE Next & Principled BSDF v2 safety."""
+        code = script_code or ""
+        # Replace bare `var.use_nodes = True` with safe node_tree guard (avoids Blender 5.3/6.0 deprecation warning)
+        code = re.sub(
+            r"^([ \t]*)([A-Za-z_][A-Za-z0-9_\.]*)\.use_nodes\s*=\s*True\b",
+            r"\1if getattr(\2, 'node_tree', None) is None: \2.use_nodes = True",
+            code,
+            flags=re.MULTILINE,
+        )
+        # Map legacy Principled BSDF input keys onto Blender 4.x/5.x equivalents via helper
+        code = re.sub(
+            r"(\b[A-Za-z_][A-Za-z0-9_]*)\.inputs\[(['\"])(Emission|Specular|Transmission|Subsurface|Clearcoat)\2\]\.default_value\s*=\s*([^\n]+)",
+            r"ultron_set_bsdf_input(\1, '\3', \4)",
+            code,
+        )
+        # Guard legacy render.engine assignments
+        code = re.sub(
+            r"^([ \t]*)(?:bpy\.context\.scene|scene)\.render\.engine\s*=\s*(['\"])BLENDER_EEVEE(?:_NEXT)?\2",
+            r"\1ultron_set_render_engine('BLENDER_EEVEE_NEXT')",
+            code,
+            flags=re.MULTILINE,
+        )
+        return code
+
     def inject_studio_preamble_if_needed(self, script_code: str, prompt_goal: str = "") -> str:
-        """Upgrades LLM-generated bpy scripts with PBRShaderForge & BMesh studio helpers if missing."""
+        """Upgrades LLM-generated bpy scripts with PBRShaderForge, BMesh studio helpers, and Blender 5.3 compat."""
         code = (script_code or "").strip()
         if not code:
             return self.compile_bpy_script(prompt_goal)
+        code = self.normalize_blender5_compat(code)
         if "setup_studio_cinematic_rig" in code and "create_studio_pbr_material" in code:
             return code
         preamble = "\n".join([

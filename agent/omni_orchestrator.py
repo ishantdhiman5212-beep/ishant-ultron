@@ -57,6 +57,31 @@ logger = logging.getLogger("Ultron.OmniOrchestrator")
 class OmniOrchestrator:
     """Master autonomous execution controller for Project Ultron v4.0."""
 
+    _3D_CREATE_INTENT_RE = re.compile(
+        r"(?:"
+        r"\b(?:create|make|build|generate|design|model|sculpt|craft|render|spawn)\b"
+        r"[\w\s,'-]{0,60}?"
+        r"(?:\b3d(?:\s+(?:model|asset|mesh|object|scene))?\b|\b(?:in|with|using|inside)\s+blender\b)"
+        r"|"
+        r"\b(?:in|with|using|inside)\s+blender\b"
+        r"[\w\s,'-]{0,40}?"
+        r"\b(?:create|make|build|generate|design|model|sculpt|craft|render|spawn)\b"
+        r")",
+        re.IGNORECASE,
+    )
+    _BLENDER_EDIT_EXPORT_RE = re.compile(
+        r"\b(?:export|save\s+as|extrude|bevel|subdivide|subdivision|shade\s+smooth|"
+        r"rotate|scale|move|delete|clear\s+scene|undo|redo|refine|"
+        r"look\s+(?:more\s+)?real|more\s+realistic|wireframe|edit\s+mode|object\s+mode|sculpt\s+mode|orbit\s+view)\b",
+        re.IGNORECASE,
+    )
+    _OPENCODE_MENTION_RE = re.compile(r"\bopen\s*code\b", re.IGNORECASE)
+    _OPENCODE_PERMISSION_GRANT_RE = re.compile(
+        r"\b(?:with\s+(?:my\s+)?permission|i\s+(?:give|grant)\s+(?:you\s+)?permission|"
+        r"permission\s+granted|i\s+allow|allow\s+open\s*code|you\s+have\s+permission|approved?)\b",
+        re.IGNORECASE,
+    )
+
     UNIFIED_TOOL_REGISTRY: Tuple[str, ...] = (
         "shell_exec",
         "file_management",
@@ -93,6 +118,20 @@ class OmniOrchestrator:
         try:
             event_bus.subscribe("gesture/circle_to_analyze", self._on_circle_to_analyze)
             event_bus.subscribe("sentinel/flick_confirm", self._on_flick_confirm)
+            event_bus.subscribe("gesture/stark_voice_trigger", self._on_stark_voice_trigger)
+        except Exception:
+            pass
+
+    def _on_stark_voice_trigger(self, event: Any) -> None:
+        payload = event.payload if hasattr(event, "payload") else event
+        cursor_xy = payload.get("cursor_xy") if isinstance(payload, dict) else None
+        try:
+            event_bus.publish(
+                "ui/hud_banner",
+                {"msg": f"ULTRON // STARK VOICE READY @ {cursor_xy or 'DESKTOP'}"},
+                source="orchestrator",
+            )
+            event_bus.publish("audio/wake_triggered", {"source": "stark_radial_gesture"}, priority=EventPriority.HIGH, source="orchestrator")
         except Exception:
             pass
 
@@ -116,6 +155,150 @@ class OmniOrchestrator:
         state_store.update_brain(staged_proactive_action=None)
         prompt = str(staged["action_prompt"])
         task_manager.submit_task(f"[FlickConfirm] {prompt[:52]}", lambda _ctx: self.execute_directive(prompt), tier="SWARM")
+
+    def _handle_opencode_directive(self, user_instruction: str) -> Optional[ExecutionResult]:
+        """Enforces explicit user-request + explicit-permission gating around OpenCode CLI execution."""
+        from agent.opencode_bridge import opencode_bridge
+        from brain.os_tools import execute_os_tool
+
+        raw = (user_instruction or "").strip()
+        low = raw.lower().rstrip(".!?,")
+        if not low:
+            return None
+
+        # 1. Resolve pending OpenCode confirmation first (unless a newer Co-Pilot confirmation is active)
+        pending = getattr(state_store.snapshot().brain, "pending_opencode_request", None)
+        if isinstance(pending, dict) and pending.get("prompt"):
+            age_sec = time.time() - float(pending.get("created_at", 0.0) or 0.0)
+            copilot_pending = getattr(self, "_pending_confirmation", None)
+            copilot_newer = (
+                isinstance(copilot_pending, dict)
+                and (time.time() - float(copilot_pending.get("created_at", 0.0) or 0.0)) < 120.0
+                and float(copilot_pending.get("created_at", 0.0) or 0.0) >= float(pending.get("created_at", 0.0) or 0.0)
+            )
+            if age_sec > 180.0:
+                state_store.update_brain(pending_opencode_request=None)
+            elif copilot_newer and not self._OPENCODE_MENTION_RE.search(low):
+                return None
+            elif re.match(
+                r"^(?:yes|yeah|yep|allow(?:\s+open\s*code)?|grant(?:\s+permission)?|give\s+permission|"
+                r"approve|approved|go\s+ahead|do\s+it|run(?:\s+open\s*code)?|sure|ok|okay)$",
+                low,
+            ):
+                state_store.update_brain(pending_opencode_request=None)
+                res = execute_os_tool(
+                    "delegate_to_opencode",
+                    {
+                        "prompt": str(pending["prompt"]),
+                        "cwd": pending.get("cwd") or str(settings.WORKSPACE_DIR),
+                        "files": list(pending.get("files") or []),
+                        "session_id": pending.get("session_id"),
+                        "approved": True,
+                    },
+                )
+                reply = str(
+                    res.get("message")
+                    or ("OpenCode completed your task cleanly, Ishu." if res.get("success") else "OpenCode execution failed, Ishu.")
+                )
+                event_bus.publish_sync("ui/dialogue_update", {"user": raw, "ultron": reply}, source="orchestrator")
+                ultron_voice.speak(reply, block=False)
+                return ExecutionResult(
+                    success=bool(res.get("success", False)),
+                    message=reply,
+                    error=str(res.get("error") or ""),
+                )
+            elif re.match(
+                r"^(?:no|nope|nah|deny|cancel|reject|stop|don'?t(?:\s+use\s+open\s*code)?)$",
+                low,
+            ):
+                state_store.update_brain(pending_opencode_request=None)
+                opencode_bridge.revoke_permission()
+                reply = "Understood, Ishu. Cancelled OpenCode—I will only run it when you permit it."
+                event_bus.publish_sync("ui/dialogue_update", {"user": raw, "ultron": reply}, source="orchestrator")
+                ultron_voice.speak(reply, block=False)
+                return ExecutionResult(success=True, message=reply)
+
+        if not self._OPENCODE_MENTION_RE.search(low):
+            return None
+
+        # 2. Pure connection / status check ("is opencode connected", "check opencode status")
+        is_status_query = bool(
+            re.search(
+                r"\b(?:connected|connect|available|ready|installed|status|version|working)\b",
+                low,
+            )
+            and not re.search(r"\b(?:to\s+(?:write|build|create|fix|refactor|edit|generate|make|run|test)|on\s+)\b", low)
+        )
+        if is_status_query:
+            exe = opencode_bridge.find_executable()
+            srv = opencode_bridge.is_server_alive()
+            if exe or srv:
+                reply = (
+                    f"Yes, OpenCode is connected ({exe or 'HTTP attach server'}), Ishu. "
+                    "I will only invoke it when you explicitly ask for OpenCode and grant permission."
+                )
+                ok = True
+            else:
+                reply = "OpenCode CLI was not detected on this system, Ishu."
+                ok = False
+            event_bus.publish_sync("ui/dialogue_update", {"user": raw, "ultron": reply}, source="orchestrator")
+            ultron_voice.speak(reply, block=False)
+            return ExecutionResult(success=ok, message=reply)
+
+        # 3. Standalone permission phrase ("I allow opencode" without task)
+        clean_task = self._OPENCODE_PERMISSION_GRANT_RE.sub("", raw).strip(" ,.-")
+        clean_task = re.sub(
+            r"^(?:please\s+)?(?:use|ask|tell|run|launch)\s+open\s*code(?:\s+to)?\s*",
+            "",
+            clean_task,
+            flags=re.IGNORECASE,
+        ).strip()
+        clean_task = re.sub(r"^(?:to|for)\s+", "", clean_task, flags=re.IGNORECASE).strip()
+        if not clean_task or self._OPENCODE_MENTION_RE.sub("", clean_task).strip() == "":
+            reply = "Got it, Ishu. OpenCode stays permission-gated—tell me the coding task and say allow OpenCode when you want me to run it."
+            event_bus.publish_sync("ui/dialogue_update", {"user": raw, "ultron": reply}, source="orchestrator")
+            ultron_voice.speak(reply, block=False)
+            return ExecutionResult(success=True, message=reply)
+
+        # 4. Execute immediately ONLY if permission was explicitly granted in this same request; otherwise ask permission!
+        if self._OPENCODE_PERMISSION_GRANT_RE.search(low):
+            res = execute_os_tool(
+                "delegate_to_opencode",
+                {"prompt": clean_task, "cwd": str(settings.WORKSPACE_DIR), "approved": True},
+            )
+            reply = str(
+                res.get("message")
+                or ("OpenCode finished the task cleanly, Ishu." if res.get("success") else "OpenCode failed to complete the task.")
+            )
+            event_bus.publish_sync("ui/dialogue_update", {"user": raw, "ultron": reply}, source="orchestrator")
+            ultron_voice.speak(reply, block=False)
+            return ExecutionResult(
+                success=bool(res.get("success", False)),
+                message=reply,
+                error=str(res.get("error") or ""),
+            )
+
+        if not opencode_bridge.is_available(check_server=True):
+            reply = "OpenCode CLI is not installed or available right now, Ishu."
+            event_bus.publish_sync("ui/dialogue_update", {"user": raw, "ultron": reply}, source="orchestrator")
+            ultron_voice.speak(reply, block=False)
+            return ExecutionResult(success=False, message=reply, error="OPENCODE_UNAVAILABLE")
+
+        state_store.update_brain(
+            pending_opencode_request={
+                "prompt": clean_task,
+                "cwd": str(settings.WORKSPACE_DIR),
+                "files": [],
+                "created_at": time.time(),
+            }
+        )
+        reply = (
+            f"OpenCode CLI is connected, Ishu. Do I have your permission to use OpenCode for '{clean_task[:90]}'? "
+            "Say 'yes' or 'allow OpenCode' to proceed, or 'no' to cancel."
+        )
+        event_bus.publish_sync("ui/dialogue_update", {"user": raw, "ultron": reply}, source="orchestrator")
+        ultron_voice.speak(reply, block=False)
+        return ExecutionResult(success=True, message=reply)
 
     @staticmethod
     def _should_route_swarm(user_instruction: str) -> bool:
@@ -234,9 +417,9 @@ class OmniOrchestrator:
             "in notepad", "use chrome", "list files", "show desktop files",
             "battery", "pc health", "system health", "hardware health", "ip address",
             "clipboard", "what time", "current time", "what is the date", "today's date",
-            "close it", "open it", "save it",
+            "close it", "open it", "save it", "opencode", "open code",
         )
-        if any(ex in low for ex in legacy_exclusions):
+        if any(ex in low for ex in legacy_exclusions) or self._3D_CREATE_INTENT_RE.search(low):
             return None
         if re.match(r"^(?:calculate|compute|evaluate|solve)\b", low) and "calculator" not in low:
             return None
@@ -628,14 +811,73 @@ class OmniOrchestrator:
                 ultron_voice.speak(reply, block=False)
                 return ExecutionResult(success=True, message=reply)
 
+            # 1a4. OpenCode Explicit Request, Status Check & Mandatory Permission Gate
+            oc_res = self._handle_opencode_directive(user_instruction)
+            if oc_res is not None:
+                return oc_res
+
+            # 1a5. Zero-API OpenSky Screen Numbering ("show numbers" / "click 14") & User Workflows (<2ms)
+            try:
+                from automation.vision_som import parse_number_command, vision_som
+                from brain.user_workflows import user_workflow_engine
+
+                num_cmd = parse_number_command(user_instruction, numbers_active=vision_som.numbers_active)
+                if num_cmd is not None:
+                    act = num_cmd.get("action")
+                    if act == "show":
+                        res_n = vision_som.show_numbers()
+                    elif act == "hide":
+                        res_n = vision_som.hide_numbers()
+                    elif act == "click":
+                        res_n = vision_som.click_numbered_control(
+                            int(num_cmd["num"]),
+                            button=str(num_cmd.get("button", "left")),
+                            double=bool(num_cmd.get("double", False)),
+                        )
+                    else:
+                        vision_som.hide_numbers()
+                        res_n = {"success": False, "message": "Invalid screen number. Say 'show numbers' again, Ishu."}
+                    reply = str(res_n.get("message") or "Done, Ishu.")
+                    event_bus.publish_sync("ui/dialogue_update", {"user": user_instruction, "ultron": reply}, source="orchestrator")
+                    ultron_voice.speak(reply, block=False)
+                    return ExecutionResult(success=bool(res_n.get("success", False)), message=reply)
+
+                wf_res = user_workflow_engine.try_handle_command(user_instruction)
+                if wf_res is not None:
+                    reply = str(wf_res.get("message") or "Workflow complete, Ishu.")
+                    event_bus.publish_sync("ui/dialogue_update", {"user": user_instruction, "ultron": reply}, source="orchestrator")
+                    ultron_voice.speak(reply, block=False)
+                    return ExecutionResult(success=bool(wf_res.get("success", False)), message=reply)
+
+                t_hl = re.match(r"^(?:highlight|point\s+(?:to|at))\s+(?:the\s+)?(.{2,80}?)[.!?]?$", user_instruction.strip(), re.I)
+                if t_hl:
+                    res_hl = vision_som.highlight_target(t_hl.group(1).strip())
+                    reply = str(res_hl.get("message") or "Done, Ishu.")
+                    event_bus.publish_sync("ui/dialogue_update", {"user": user_instruction, "ultron": reply}, source="orchestrator")
+                    ultron_voice.speak(reply, block=False)
+                    return ExecutionResult(success=bool(res_hl.get("success", False)), message=reply)
+
+                if re.fullmatch(r"(?:copy\s+(?:a\s+)?screenshot(?:\s+to\s+clipboard)?|screenshot\s+to\s+clipboard)", user_instruction.strip().lower().rstrip(".!?")):
+                    res_ss = vision_som.copy_screenshot_to_clipboard()
+                    reply = str(res_ss.get("message") or "Screenshot copied, Ishu.")
+                    event_bus.publish_sync("ui/dialogue_update", {"user": user_instruction, "ultron": reply}, source="orchestrator")
+                    ultron_voice.speak(reply, block=False)
+                    return ExecutionResult(success=bool(res_ss.get("success", False)), message=reply)
+            except Exception as exc:
+                logger.debug("Number/workflow handler note: %s", exc)
+
             # 1b. Fast-path Confirmation of Staged Proactive Sentinel Action (<10ms)
             t_clean = user_instruction.strip().lower()
-            if re.match(r"^(?:yes|yeah|yep|do it|fix it|patch it|apply it|go ahead|run it|sure|ok|okay)[.!]?$", t_clean):
+            has_copilot_pending = bool(
+                self._pending_confirmation
+                and (time.time() - float(self._pending_confirmation.get("created_at", 0.0) or 0.0)) < 120.0
+            )
+            if not has_copilot_pending and re.match(r"^(?:yes|yeah|yep|do it|fix it|patch it|apply it|go ahead|run it|sure|ok|okay)[.!]?$", t_clean):
                 staged = getattr(state_store.snapshot().brain, "staged_proactive_action", None)
                 if isinstance(staged, dict) and staged.get("action_prompt"):
                     state_store.update_brain(staged_proactive_action=None)
                     staged_prompt = str(staged["action_prompt"])
-                    staged_res = self._try_execute_omega_pipeline(staged_prompt, allow_llm=True)
+                    staged_res = self._try_execute_omega_pipeline(staged_prompt)
                     if staged_res is not None:
                         return staged_res
                     return self.execute_react_goal(staged_prompt)
@@ -747,7 +989,7 @@ class OmniOrchestrator:
             # 1b4c. Autonomous ReAct OS Executive (coding, scripting, file workflows, deep UIA inspection & self-correction)
             low_react = user_instruction.lower()
             react_legacy_skip = ("create folder", "create file", "screenshot", "daily briefing", "list files", "show desktop files", "blender", "vscode", "vs code", "in notepad", "use chrome")
-            if react_engine.should_engage(user_instruction) and not any(k in low_react for k in react_legacy_skip) and not self._should_route_to_copilot(user_instruction):
+            if react_engine.should_engage(user_instruction) and not any(k in low_react for k in react_legacy_skip) and not self._3D_CREATE_INTENT_RE.search(low_react) and not self._should_route_to_copilot(user_instruction):
                 logger.info("Engaging Autonomous ReAct Executive for: '%s'", user_instruction)
                 result_obj = self.execute_react_goal(user_instruction)
                 return result_obj
@@ -953,18 +1195,31 @@ class OmniOrchestrator:
                 return ExecutionResult(success=True, message=f"Internal UI command '{node.title}' executed.")
 
             # 1a. Dedicated Autonomous Blender 3D Engine Directives
-            elif any(k in target_lower for k in [
+            elif self._3D_CREATE_INTENT_RE.search(target_lower) or any(k in target_lower for k in [
                 "make 3d model", "create 3d model", "make a 3d model", "create a 3d model",
                 "3d model from image", "model from image", "image to 3d", "generate 3d",
                 "edit 3d model", "refine 3d", "refine the model", "refine model",
                 "look more real", "make it look real", "sculpt in blender", "sculpt ",
                 "subdivide", "subdivision", "shade smooth", "bevel ", "extrude in blender",
-                "orbit view", "wireframe", "export 3d model", "in blender", "use blender", "open blender"
+                "orbit view", "wireframe", "export 3d model", "in blender", "use blender",
+                "using blender", "with blender", "inside blender", "open blender", "launch blender",
             ]):
                 from control.blender_controller import blender_controller
                 from agent.blender_3d_engine import blender_3d_engine
 
-                if any(k in target_lower for k in ["from image", "see image", "seeing image", "image to 3d"]):
+                is_image_3d = any(k in target_lower for k in ["from image", "see image", "seeing image", "image to 3d"])
+                is_edit_or_export = bool(self._BLENDER_EDIT_EXPORT_RE.search(target_lower)) or any(
+                    k in target_lower for k in [
+                        "export", "refine", "look real", "look more real", "sculpt", "subdivide", "subdivision",
+                        "shade smooth", "edit 3d", "extrude", "bevel", "scale", "rotate", "shading",
+                        "orbit", "edit mode", "object mode", "wireframe", "mouse and keyboard", "keyboard and mouse",
+                    ]
+                )
+                is_open_close_only = bool(
+                    re.match(r"^(?:open|launch|start|close|quit|exit|focus)\s+blender\b", target_lower)
+                ) and not bool(self._3D_CREATE_INTENT_RE.search(target_lower)) and not is_edit_or_export
+
+                if is_image_3d:
                     img_path = ""
                     tokens = target.split()
                     for tok in tokens:
@@ -976,17 +1231,18 @@ class OmniOrchestrator:
                         frame_path, _ = screen_grabber.capture_screen_to_disk()
                         img_path = str(frame_path)
                     ok, reply_msg, _ = blender_3d_engine.generate_3d_from_image(img_path, target, auto_refine=True)
-                elif any(k in target_lower for k in ["make 3d", "create 3d", "generate 3d", "make a 3d", "create a 3d"]) and "refine" not in target_lower and "look more real" not in target_lower:
-                    ok, reply_msg, _ = blender_3d_engine.create_3d_from_prompt(target, auto_refine=True)
                 elif "export" in target_lower:
                     fmt = "obj" if "obj" in target_lower else ("fbx" if "fbx" in target_lower else "gltf")
                     ok, reply_msg = blender_3d_engine.export_model(fmt)
-                elif any(k in target_lower for k in [
-                    "refine", "look real", "look more real", "sculpt", "subdivide", "subdivision",
-                    "shade smooth", "edit 3d", "extrude", "bevel", "scale", "rotate", "shading",
-                    "orbit", "edit mode", "object mode", "mouse and keyboard", "keyboard and mouse"
-                ]):
+                elif is_edit_or_export and not (self._3D_CREATE_INTENT_RE.search(target_lower) and "sculpt" in target_lower and "refine" not in target_lower):
                     ok, reply_msg = blender_3d_engine.edit_3d_model(target)
+                elif is_open_close_only:
+                    ok, reply_msg = laptop_controller.use_app_and_execute(target)
+                elif self._3D_CREATE_INTENT_RE.search(target_lower) or "blender" in target_lower:
+                    cleaned_prompt = re.sub(r"\b(?:in|with|using|inside)\s+blender\b", "", target, flags=re.IGNORECASE).strip(" ,.") or target
+                    ok, reply_msg, _ = blender_3d_engine.create_3d_from_prompt(
+                        prompt=cleaned_prompt, in_background=False, auto_refine=True
+                    )
                 else:
                     ok, reply_msg = laptop_controller.use_app_and_execute(target)
 
@@ -1498,7 +1754,7 @@ class OmniOrchestrator:
         if any(
             skip in low
             for skip in (
-                "blender", "3d model", "create folder", "create file", "write file",
+                "blender", "3d model", "opencode", "open code", "create folder", "create file", "write file",
                 "write to file", "read file", "edit file", "screenshot", "and save it",
                 "what's on my screen", "what is on my screen",
             )
