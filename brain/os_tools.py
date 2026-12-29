@@ -793,6 +793,20 @@ def tool_screenshot_clipboard(args: Dict[str, Any]) -> Dict[str, Any]:
     return vision_som.copy_screenshot_to_clipboard(region=reg_tuple)  # type: ignore[arg-type]
 
 
+def tool_zoom_screenshot(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Captures a non-mutating pixel-accurate zoom crop from the active screenshot with inverse coordinate mapping."""
+    from automation.vision_som import vision_som
+
+    return vision_som.zoom_screenshot(
+        x=int(args.get("x", 0) or 0),
+        y=int(args.get("y", 0) or 0),
+        width=int(args.get("width", 400) or 400),
+        height=int(args.get("height", 300) or 300),
+        output_width=int(args.get("output_width", 1024) or 1024),
+        state_id=args.get("state_id"),
+    )
+
+
 TOOL_REGISTRY: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
     "list_dir": tool_list_dir,
     "read_file": tool_read_file,
@@ -823,17 +837,43 @@ TOOL_REGISTRY: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
     "user_workflow": tool_user_workflow,
     "wait": tool_wait,
     "screenshot_clipboard": tool_screenshot_clipboard,
+    "zoom_screenshot": tool_zoom_screenshot,
 }
 
 
 def execute_os_tool(tool_name: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Dispatches a named OS tool safely through the unified executive registry."""
+    """Dispatches a named OS tool safely through schema argument repair, idempotency, and the unified registry."""
+    from automation.visual_preflight import action_idempotency
+    from security.argument_repair import repair_tool_arguments
+
     norm = (tool_name or "").strip().lower()
     fn = TOOL_REGISTRY.get(norm)
     if fn is None:
         return {"success": False, "error": "UNKNOWN_TOOL", "message": f"Unknown OS tool '{tool_name}'."}
+
+    clean_args, repaired_paths, repair_err = repair_tool_arguments(norm, args)
+    if repair_err is not None:
+        return {"success": False, "error": repair_err, "message": f"Malformed arguments for tool '{norm}'."}
+    if repaired_paths:
+        logger.debug("ArgumentRepair normalized %s fields: %s", norm, repaired_paths)
+
+    idem_key = str(clean_args.get("idempotency_key") or "").strip()
+    if idem_key:
+        outcome, cached = action_idempotency.acquire(idem_key, norm, clean_args)
+        if outcome == "conflict":
+            return dict(cached or {"success": False, "error": "IDEMPOTENCY_CONFLICT"})
+        if outcome == "replay" and cached is not None:
+            return dict(cached)
+        if outcome == "in_flight":
+            return {"success": False, "error": "ACTION_IN_FLIGHT", "message": f"Action '{idem_key}' already in flight."}
+
     try:
-        return fn(dict(args or {}))
+        res = fn(clean_args)
+        if idem_key:
+            action_idempotency.complete(idem_key, res)
+        return res
     except Exception as exc:
+        if idem_key:
+            action_idempotency.abort(idem_key)
         logger.warning("OS tool '%s' raised exception: %s", norm, exc)
         return {"success": False, "error": type(exc).__name__, "message": str(exc)}

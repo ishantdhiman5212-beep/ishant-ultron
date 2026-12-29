@@ -58,6 +58,8 @@ class LiveScreenScene:
     under_cursor_element: Optional[str] = None
     visible_text_summary: str = ""
     raw_webp_bytes: bytes = b""
+    state_id: str = ""
+    hwnd_verified_at_capture: bool = False
 
 
 def compute_dhash_64x64(frame_bgr: np.ndarray) -> int:
@@ -446,6 +448,7 @@ class LiveScreenObserver:
                 self.skipped_ticks += 1
                 hover_lbl = self.resolve_under_cursor(cpos, prev_scene.elements)
                 if hover_lbl != prev_scene.under_cursor_element:
+                    state_id_now = prev_scene.state_id or f"st_{time.perf_counter_ns()}_{dhash:016x}"
                     updated = LiveScreenScene(
                         timestamp=prev_scene.timestamp,
                         foreground_hwnd=hwnd,
@@ -458,6 +461,8 @@ class LiveScreenObserver:
                         under_cursor_element=hover_lbl,
                         visible_text_summary=prev_scene.visible_text_summary,
                         raw_webp_bytes=prev_scene.raw_webp_bytes,
+                        state_id=state_id_now,
+                        hwnd_verified_at_capture=getattr(prev_scene, "hwnd_verified_at_capture", False),
                     )
                     state_store.update_live_scene(updated)
                     self._publish_ui_update()
@@ -524,6 +529,8 @@ class LiveScreenObserver:
             under_cursor_element=hover_lbl,
             visible_text_summary=" | ".join(summary_parts)[:360],
             raw_webp_bytes=webp_bytes,
+            state_id=f"st_{time.perf_counter_ns()}_{dhash:016x}",
+            hwnd_verified_at_capture=bool(hwnd and win32_input.is_window_valid(hwnd)),
         )
 
         scan_ms = (time.perf_counter_ns() - t0) / 1_000_000.0

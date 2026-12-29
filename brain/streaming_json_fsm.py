@@ -35,6 +35,7 @@ READ_ONLY_SPECULATIVE_TOOLS = frozenset(
         "browser_read",
         "process_manage",
         "verify_screen",
+        "zoom_screenshot",
     }
 )
 

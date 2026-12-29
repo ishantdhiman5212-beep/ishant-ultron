@@ -112,7 +112,14 @@ class AuditLedger:
         """
         import time
         ts = timestamp if timestamp is not None else time.time()
-        payload_str = json.dumps(payload, sort_keys=True)
+        safe_payload: Any = payload
+        try:
+            from security.privacy_redactor import privacy_redactor
+
+            safe_payload = privacy_redactor.redact_payload(payload)
+        except Exception:
+            safe_payload = payload
+        payload_str = json.dumps(safe_payload, sort_keys=True, default=str)
 
         with self._db_lock:
             conn = self._get_connection()

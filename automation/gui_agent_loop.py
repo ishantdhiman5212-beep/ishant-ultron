@@ -35,8 +35,8 @@ logger = logging.getLogger("Ultron.GUIAgentLoop")
 
 _VISION_STEP_SYS_PROMPT = (
     "GUI Vision Agent. Inspect the [ID] badges on the screenshot and the ID|Type|Text legend.\n"
-    'Output strictly JSON: {"a":"click|dclick|rclick|type|key|done","id":int,"t":str}\n'
-    'Example: {"a":"click","id":14} or {"a":"type","id":5,"t":"hello"} or {"a":"done","id":0,"t":""}.'
+    'Output strictly JSON: {"a":"click|dclick|rclick|type|key|zoom|done","id":int,"t":str,"x":int,"y":int,"w":int,"h":int}\n'
+    'Example: {"a":"click","id":14} or {"a":"zoom","x":400,"y":200,"w":500,"h":300} or {"a":"done","id":0,"t":""}.'
 )
 
 
@@ -338,33 +338,44 @@ class GUIActionLoop:
         max_steps: int,
         scene: LiveScreenScene,
         history: List[str],
+        *,
+        zoom_bytes: Optional[bytes] = None,
+        zoom_note: str = "",
     ) -> Optional[Dict[str, Any]]:
         """
-        Token-optimized VLM step: sends annotated SoM WebP (<=1280px, q=78) plus
-        compact CSV-style `ID|Type|Text` legend (max 40 chars/label, zero raw x/y coords).
+        Token-optimized VLM step: sends annotated SoM WebP (<=1280px, q=78) or active zoom PNG crop
+        plus compact CSV-style `ID|Type|Text` legend (max 40 chars/label, zero raw x/y coords).
         """
         legend_csv = live_screen_observer.format_som_csv_legend(scene, max_label_chars=40)
         hist_str = "; ".join(history[-3:]) if history else "none"
         prompt = (
             f"Goal: {goal}\n"
             f"Step {step_idx}/{max_steps} | Done: {hist_str}\n"
-            f"{legend_csv}"
+            + (f"Zoom Note: {zoom_note}\n" if zoom_note else "")
+            + f"{legend_csv}"
         )
-        webp_bytes = self._ensure_scene_webp(scene)
+        img_bytes = zoom_bytes if zoom_bytes is not None else self._ensure_scene_webp(scene)
+        img_mime = "image/png" if zoom_bytes is not None else "image/webp"
         resp = model_arbitrator.generate(
             prompt,
-            image_bytes=webp_bytes,
-            image_mime="image/webp",
+            image_bytes=img_bytes,
+            image_mime=img_mime,
             system_prompt=_VISION_STEP_SYS_PROMPT,
             json_mode=True,
-            max_tokens=120,
+            max_tokens=140,
             refine_persona=False,
         )
         if resp.provider == "degraded" or not resp.text:
             return None
         return self._extract_json(resp.text)
 
-    def _actuate_vision_plan(self, plan: Dict[str, Any], scene: LiveScreenScene) -> Dict[str, Any]:
+    def _actuate_vision_plan(
+        self,
+        plan: Dict[str, Any],
+        scene: LiveScreenScene,
+        *,
+        zoom_mapping: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         # Support both ultra-short schema {"a":..., "id":..., "t":...} and legacy schemas
         short_map = {
             "click": "click",
@@ -382,6 +393,9 @@ class GUIActionLoop:
         cx = int(plan.get("x", 0) or 0)
         cy = int(plan.get("y", 0) or 0)
         target_w = 32
+
+        if zoom_mapping is not None and (cx > 0 or cy > 0) and not mark_id:
+            cx, cy = vision_som.map_zoom_point_to_screen(cx, cy, zoom_mapping)
 
         if mark_id and mark_id in getattr(scene, "id_to_rect", {}):
             cx, cy, target_w, _ = scene.id_to_rect[mark_id]
@@ -427,6 +441,17 @@ class GUIActionLoop:
         if cx <= 0 and cy <= 0:
             return {"success": False, "message": f"No grounded coordinates for '{target_lbl or mark_id}'"}
 
+        from automation.visual_preflight import visual_preflight
+
+        pf = visual_preflight.verify_pointer_target(scene, cx, cy)
+        if not pf.accepted:
+            return {
+                "success": False,
+                "error": pf.status,
+                "stale_retryable": True,
+                "message": f"Visual preflight rejected ({pf.status}): {pf.message}",
+            }
+
         if target_lbl:
             ui_spatial_cache.record(scene.foreground_exe or "desktop", target_lbl, cx, cy, scene.window_rect)
 
@@ -437,6 +462,8 @@ class GUIActionLoop:
         if act == "drag":
             to_x = int(plan.get("to_x", cx) or cx)
             to_y = int(plan.get("to_y", cy) or cy)
+            if zoom_mapping is not None and ("to_x" in plan or "to_y" in plan):
+                to_x, to_y = vision_som.map_zoom_point_to_screen(to_x, to_y, zoom_mapping)
             ok = win32_input.drag_and_drop(cx, cy, to_x, to_y)
             return {"success": ok, "action": "drag", "target": f"({cx},{cy})->({to_x},{to_y})", "source": "vision_vlm"}
 
@@ -473,11 +500,14 @@ class GUIActionLoop:
         allow_vision_llm: bool = True,
         steps_hint: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Executes closed-loop GUI steps `t = 1..max_steps` using `LiveScreenScene`."""
+        """Executes closed-loop GUI steps `t = 1..max_steps` using `LiveScreenScene`, zoom inspection, and preflight checks."""
         t0 = time.perf_counter_ns()
         steps_cap = max(1, min(12, int(max_steps)))
         planned_queue = list(steps_hint) if steps_hint is not None else self._decompose_simple_steps(goal)
         executed_history: List[str] = []
+        active_zoom_bytes: Optional[bytes] = None
+        active_zoom_mapping: Optional[Dict[str, Any]] = None
+        active_zoom_note: str = ""
 
         for step_num in range(1, steps_cap + 1):
             if state_machine.is_aborted():
@@ -509,7 +539,15 @@ class GUIActionLoop:
             if not allow_vision_llm:
                 break
 
-            vision_plan = self._ask_vision_step(goal, step_num, steps_cap, scene, executed_history)
+            vision_plan = self._ask_vision_step(
+                goal,
+                step_num,
+                steps_cap,
+                scene,
+                executed_history,
+                zoom_bytes=active_zoom_bytes,
+                zoom_note=active_zoom_note,
+            )
             if vision_plan is None:
                 break
             v_act = str(vision_plan.get("a") or vision_plan.get("action") or "").lower().strip()
@@ -523,8 +561,30 @@ class GUIActionLoop:
                     "message": str(vision_plan.get("reason") or f"Completed GUI goal '{goal}'."),
                 }
 
-            step_res = self._actuate_vision_plan(vision_plan, scene)
+            if v_act == "zoom" and active_zoom_bytes is None:
+                zres = vision_som.zoom_screenshot(
+                    x=int(vision_plan.get("x", 0) or 0),
+                    y=int(vision_plan.get("y", 0) or 0),
+                    width=int(vision_plan.get("w", vision_plan.get("width", 480)) or 480),
+                    height=int(vision_plan.get("h", vision_plan.get("height", 320)) or 320),
+                    output_width=int(vision_plan.get("output_width", 1024) or 1024),
+                )
+                if zres.get("success"):
+                    active_zoom_bytes = zres.get("image_bytes")
+                    active_zoom_mapping = zres.get("coordinate_mapping")
+                    active_zoom_note = f"Zoomed crop {active_zoom_mapping}; return click x/y in crop pixels."
+                    executed_history.append("zoom:region")
+                    continue
+
+            step_res = self._actuate_vision_plan(vision_plan, scene, zoom_mapping=active_zoom_mapping)
+            active_zoom_bytes = None
+            active_zoom_mapping = None
+            active_zoom_note = ""
             if not step_res.get("success", False):
+                if step_res.get("stale_retryable") and step_num < steps_cap:
+                    executed_history.append(f"stale_retry:{step_res.get('error')}")
+                    time.sleep(0.12)
+                    continue
                 return {"success": False, "steps": executed_history, "message": step_res.get("message", "Vision GUI step failed.")}
             executed_history.append(f"{step_res.get('action')}:{step_res.get('target')}")
             if not planned_queue and bool(vision_plan.get("done", False)):

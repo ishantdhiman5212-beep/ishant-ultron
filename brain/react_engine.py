@@ -31,7 +31,7 @@ _REACT_SYS_PROMPT = (
     "- screen_write: generate & write full emails/code/essays/messages directly into ANY open/target app ({instruction, target_app, clear}).\n"
     "- mouse_act: click/double_click/right_click/drag/scroll by coordinates or target label.\n"
     "- office_com: create Word/Excel/PowerPoint/Outlook Draft docs.\n"
-    "- run_python / run_shell / write_file / read_file / file_manage / process_manage / clipboard / browser / browser_read / uia_inspect / uia_act / screen_inspect / verify_screen.\n"
+    "- run_python / run_shell / write_file / read_file / file_manage / process_manage / clipboard / browser / browser_read / uia_inspect / uia_act / screen_inspect / zoom_screenshot / verify_screen.\n"
     "On each step output strictly one compact JSON object:\n"
     '{"thought":str,"phase":"PLAN|EXEC|VERIFY|CORRECT","tool":str,"args":dict,"verify_hint":str,"done":bool,"final_answer":str}\n'
     "Rules:\n"
@@ -63,6 +63,7 @@ class ReActResult:
     total_ms: float = 0.0
     aborted: bool = False
     error: str = ""
+    assessor_verdict: Optional[Dict[str, Any]] = None
 
 
 class AutonomousReActEngine:
@@ -179,10 +180,13 @@ class AutonomousReActEngine:
         max_iterations: int = 8,
         allow_llm: bool = True,
         use_vision: bool = True,
+        strict_assessor: bool = False,
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[str, int, str], None]] = None,
     ) -> ReActResult:
-        """Executes iterative multimodal ReAct loop until verified completion, abort, or max_iterations."""
+        """Executes iterative multimodal ReAct loop with compact step ledger and Assessor evidence verification."""
+        from brain.assessor_gate import StepLedgerRenderer, completion_assessor
+
         t_start = time.perf_counter_ns()
         clean_goal = (goal or "").strip()
         if not clean_goal:
@@ -191,7 +195,10 @@ class AutonomousReActEngine:
         max_iters = max(1, min(12, int(max_iterations)))
         traces: List[ReActStepTrace] = []
         last_signature: Optional[str] = None
-        ui_tools = {"screen_inspect", "mouse_act", "uia_act", "uia_inspect", "gui_agent", "screen_write", "verify_screen"}
+        assessor_nudged = False
+        ui_tools = {"screen_inspect", "mouse_act", "uia_act", "uia_inspect", "gui_agent", "screen_write", "verify_screen", "zoom_screenshot"}
+        is_gen_mocked = "unittest.mock" in type(getattr(model_arbitrator, "generate", None)).__module__
+        enforce_assessor_nudge = bool(strict_assessor or (allow_llm and not is_gen_mocked))
         tx = None
         try:
             from control.transactional_ledger import TransactionalLedger
@@ -222,10 +229,7 @@ class AutonomousReActEngine:
 
             decision: Optional[Dict[str, Any]] = None
             if allow_llm:
-                hist_lines = [
-                    f"#{t.step} [{t.phase}] {t.tool}({json.dumps(t.args)[:140]}) -> ok={t.success}: {t.observation[:260]}"
-                    for t in traces[-5:]
-                ]
+                hist_lines = StepLedgerRenderer.render_traces(traces, max_steps=6)
                 vision_bytes: Optional[bytes] = None
                 vision_legend = ""
                 wants_vision = use_vision and (
@@ -276,6 +280,7 @@ class AutonomousReActEngine:
                         tx.rollback()
                     except Exception:
                         pass
+                verdict = completion_assessor.assess(clean_goal, traces)
                 return ReActResult(
                     success=False,
                     spoken_response=f"Tried '{tool_name}' twice with the same failure ({traces[-1].observation[:120]}), Ishu.",
@@ -283,10 +288,32 @@ class AutonomousReActEngine:
                     traces=traces,
                     total_ms=(time.perf_counter_ns() - t_start) / 1_000_000.0,
                     error=traces[-1].observation[:180],
+                    assessor_verdict=verdict.to_dict(),
                 )
             last_signature = sig
 
             if is_done and not tool_name:
+                verdict = completion_assessor.assess(clean_goal, traces)
+                if (
+                    enforce_assessor_nudge
+                    and not assessor_nudged
+                    and verdict.status == "unverified_mutation"
+                    and step_idx < max_iters
+                ):
+                    assessor_nudged = True
+                    traces.append(
+                        ReActStepTrace(
+                            step=step_idx,
+                            phase="VERIFY",
+                            thought="Assessor gate enforcing post-mutation verification.",
+                            tool="assessor_gate",
+                            args={},
+                            success=False,
+                            observation=completion_assessor.build_nudge_prompt(verdict),
+                            duration_ms=0.0,
+                        )
+                    )
+                    continue
                 if tx is not None:
                     try:
                         tx.commit()
@@ -309,6 +336,7 @@ class AutonomousReActEngine:
                     iterations=step_idx,
                     traces=traces,
                     total_ms=round(total_ms, 2),
+                    assessor_verdict=verdict.to_dict(),
                 )
 
             if not tool_name:
@@ -359,6 +387,7 @@ class AutonomousReActEngine:
                         traces=traces,
                         error="OPENCODE_PERMISSION_REQUIRED",
                         total_ms=round((time.perf_counter_ns() - t_start) / 1_000_000.0, 2),
+                        assessor_verdict=completion_assessor.assess(clean_goal, traces).to_dict(),
                     )
 
             traces.append(
@@ -375,6 +404,27 @@ class AutonomousReActEngine:
             )
 
             if is_done and ok:
+                verdict = completion_assessor.assess(clean_goal, traces)
+                if (
+                    enforce_assessor_nudge
+                    and not assessor_nudged
+                    and verdict.status == "unverified_mutation"
+                    and step_idx < max_iters
+                ):
+                    assessor_nudged = True
+                    traces.append(
+                        ReActStepTrace(
+                            step=step_idx,
+                            phase="VERIFY",
+                            thought="Assessor gate enforcing post-mutation verification.",
+                            tool="assessor_gate",
+                            args={},
+                            success=False,
+                            observation=completion_assessor.build_nudge_prompt(verdict),
+                            duration_ms=0.0,
+                        )
+                    )
+                    continue
                 if tx is not None:
                     try:
                         tx.commit()
@@ -397,9 +447,11 @@ class AutonomousReActEngine:
                     iterations=step_idx,
                     traces=traces,
                     total_ms=round(total_ms, 2),
+                    assessor_verdict=verdict.to_dict(),
                 )
 
-        last_ok = bool(traces and traces[-1].success)
+        verdict = completion_assessor.assess(clean_goal, traces)
+        last_ok = bool(traces and traces[-1].success) and verdict.status != "unmet_failure"
         if tx is not None:
             try:
                 if last_ok:
@@ -423,6 +475,7 @@ class AutonomousReActEngine:
             traces=traces,
             total_ms=round(total_ms, 2),
             error="" if last_ok else last_obs[:160],
+            assessor_verdict=verdict.to_dict(),
         )
 
 

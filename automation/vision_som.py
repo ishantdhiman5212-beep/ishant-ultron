@@ -809,22 +809,35 @@ class VisionSoMEngine:
 
         if resolved is not None:
             matched_lbl, (cx, cy), src = resolved
-            try:
-                from automation.ui_spatial_cache import ui_spatial_cache
+            from automation.visual_preflight import PreflightErrorCode, visual_preflight
 
-                ui_spatial_cache.record(fg_exe or "desktop", matched_lbl, cx, cy, win_rect)
-            except Exception:
-                pass
-            ok = win32_input.ballistic_move_and_click(cx, cy, duration_ms=90, button=button, double=double)
-            self._record_sentinel_click(target_label, ok)
-            return {
-                "success": ok,
-                "source": src,
-                "lookup_ms": round(lookup_ms, 4),
-                "target": matched_lbl,
-                "coords": (cx, cy),
-                "message": f"Clicked '{matched_lbl}' at ({cx}, {cy})",
-            }
+            pf = visual_preflight.verify_pointer_target(scene, cx, cy)
+            if not pf.accepted and pf.status in (
+                PreflightErrorCode.VISUAL_TARGET_STALE,
+                PreflightErrorCode.VISUAL_OCCLUDED,
+                PreflightErrorCode.WINDOW_MOVED,
+                PreflightErrorCode.WINDOW_MINIMIZED,
+            ):
+                logger.warning("Visual preflight rejected stale live click (%s): %s", pf.status, pf.message)
+                resolved = None
+            else:
+                try:
+                    from automation.ui_spatial_cache import ui_spatial_cache
+
+                    ui_spatial_cache.record(fg_exe or "desktop", matched_lbl, cx, cy, win_rect)
+                except Exception:
+                    pass
+                ok = win32_input.ballistic_move_and_click(cx, cy, duration_ms=90, button=button, double=double)
+                self._record_sentinel_click(target_label, ok)
+                return {
+                    "success": ok,
+                    "source": src,
+                    "state_id": getattr(scene, "state_id", ""),
+                    "lookup_ms": round(lookup_ms, 4),
+                    "target": matched_lbl,
+                    "coords": (cx, cy),
+                    "message": f"Clicked '{matched_lbl}' at ({cx}, {cy})",
+                }
 
         # Explicit coordinates shortcut if supplied by AI Brain from <live_screen_vision>
         if x is not None and y is not None and (int(x) > 0 or int(y) > 0):
@@ -981,6 +994,119 @@ class VisionSoMEngine:
             return {"success": ok, "source": "live_wait", "target": mark.label, "coords": (cx, cy), "message": f"Wrote '{text}' in '{mark.label}'"}
         ok = win32_input.ballistic_move_and_click(cx, cy, duration_ms=90)
         return {"success": ok, "source": "live_wait", "target": mark.label, "coords": (cx, cy), "message": f"Clicked '{mark.label}' at ({cx}, {cy})"}
+
+    @staticmethod
+    def map_zoom_point_to_screen(crop_x: float, crop_y: float, mapping: Dict[str, Any]) -> Tuple[int, int]:
+        """Maps zoomed-crop pixel coordinates back to original desktop screen coordinates."""
+        ox = float(mapping.get("origin_x", 0.0) or 0.0)
+        oy = float(mapping.get("origin_y", 0.0) or 0.0)
+        sx = float(mapping.get("scale_x", 1.0) or 1.0)
+        sy = float(mapping.get("scale_y", 1.0) or 1.0)
+        return (int(round(ox + float(crop_x) * sx)), int(round(oy + float(crop_y) * sy)))
+
+    def zoom_screenshot(
+        self,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        *,
+        output_width: int = 1024,
+        state_id: Optional[str] = None,
+        frame_bgr: Optional[np.ndarray] = None,
+        source_size: Optional[Tuple[int, int]] = None,
+        is_zoom_crop: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        NOCA-inspired non-mutating pixel zoom crop over retained in-RAM screenshot.
+        Returns base64 PNG crop + affine inverse mapping back to original screen pixels.
+        """
+        if is_zoom_crop:
+            return {"success": False, "error": "RECURSIVE_ZOOM_FORBIDDEN", "message": "Crop the original screenshot, not an existing zoom crop."}
+        if int(width) <= 0 or int(height) <= 0 or int(x) < 0 or int(y) < 0:
+            return {"success": False, "error": "INVALID_CROP_BOUNDS", "message": "Zoom region coordinates must be positive."}
+
+        import base64
+        from io import BytesIO
+        from PIL import Image
+
+        scene = state_store.live_screen_scene
+        if state_id and scene is not None and getattr(scene, "state_id", "") and scene.state_id != state_id:
+            return {
+                "success": False,
+                "error": "VISUAL_TARGET_STALE",
+                "message": f"State '{state_id}' no longer active (current='{scene.state_id}').",
+            }
+
+        pil_img: Optional[Image.Image] = None
+        if frame_bgr is not None and getattr(frame_bgr, "size", 0) > 0:
+            rgb = frame_bgr[:, :, ::-1] if frame_bgr.ndim == 3 and frame_bgr.shape[2] >= 3 else frame_bgr
+            pil_img = Image.fromarray(rgb)
+            logical_w, logical_h = pil_img.size
+        elif scene is not None and getattr(scene, "raw_webp_bytes", b""):
+            try:
+                pil_img = Image.open(BytesIO(scene.raw_webp_bytes)).convert("RGB")
+                sw, sh = win32_input.get_screen_size()
+                logical_w, logical_h = source_size or (max(pil_img.width, sw), max(pil_img.height, sh))
+            except Exception:
+                pil_img = None
+                logical_w, logical_h = win32_input.get_screen_size()
+        else:
+            logical_w, logical_h = win32_input.get_screen_size()
+
+        if pil_img is None:
+            try:
+                captured, _ = self.capture_frame_bgr()
+                rgb = captured[:, :, ::-1] if captured.ndim == 3 and captured.shape[2] >= 3 else captured
+                pil_img = Image.fromarray(rgb)
+                logical_w, logical_h = source_size or pil_img.size
+            except Exception as exc:
+                return {"success": False, "error": "CAPTURE_UNAVAILABLE", "message": f"Unable to capture zoom source: {exc}"}
+
+        if x + width > logical_w or y + height > logical_h:
+            return {
+                "success": False,
+                "error": "OUT_OF_BOUNDS",
+                "message": f"Crop ({x},{y},{width}x{height}) exceeds {logical_w}x{logical_h} screen bounds.",
+            }
+
+        out_w = max(64, min(2048, int(output_width)))
+        out_h = max(1, int(round(float(height) * out_w / float(width))))
+        if out_h > 2048:
+            return {"success": False, "error": "OUTPUT_TOO_TALL", "message": "Zoom output height exceeds 2048px limit."}
+
+        # Map logical screen coords into retained image coords (handles 1280px downscaled WebPs accurately)
+        rx = pil_img.width / float(max(1, logical_w))
+        ry = pil_img.height / float(max(1, logical_h))
+        px1 = max(0, min(pil_img.width - 1, int(round(x * rx))))
+        py1 = max(0, min(pil_img.height - 1, int(round(y * ry))))
+        px2 = max(px1 + 1, min(pil_img.width, int(round((x + width) * rx))))
+        py2 = max(py1 + 1, min(pil_img.height, int(round((y + height) * ry))))
+
+        crop = pil_img.crop((px1, py1, px2, py2)).resize((out_w, out_h), Image.Resampling.LANCZOS)
+        buf = BytesIO()
+        crop.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        mapping = {
+            "origin_x": int(x),
+            "origin_y": int(y),
+            "scale_x": float(width) / float(out_w),
+            "scale_y": float(height) / float(out_h),
+            "crop_width": int(width),
+            "crop_height": int(height),
+            "out_w": int(out_w),
+            "out_h": int(out_h),
+        }
+        return {
+            "success": True,
+            "state_id": getattr(scene, "state_id", "") if scene else "",
+            "is_zoom_crop": True,
+            "image_bytes": png_bytes,
+            "image_base64": base64.b64encode(png_bytes).decode("ascii"),
+            "coordinate_mapping": mapping,
+            "message": f"Zoomed {width}x{height} region at ({x},{y}) into {out_w}x{out_h} PNG crop.",
+        }
 
     def read_and_summarize(self, prompt: str = "Summarize the screen") -> Dict[str, Any]:
         """Reads visible screen text from fresh `LiveScreenScene` (or RapidOCR) and summarizes via Hydra Arbitrator."""

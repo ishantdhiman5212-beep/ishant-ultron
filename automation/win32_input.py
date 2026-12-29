@@ -1336,6 +1336,47 @@ class Win32InputInjector:
                 time.sleep(0.015)
         return ok_all
 
+    def is_window_valid(self, hwnd: int) -> bool:
+        """Returns True if `hwnd` refers to a currently existing Win32 window."""
+        if not hwnd or sys.platform != "win32" or not self.user32:
+            return False
+        try:
+            return bool(self.user32.IsWindow(ctypes.wintypes.HWND(int(hwnd))))
+        except Exception:
+            return False
+
+    def is_window_visible(self, hwnd: int) -> bool:
+        """Returns True if `hwnd` is visible via Win32 `IsWindowVisible`."""
+        if not hwnd or sys.platform != "win32" or not self.user32:
+            return False
+        try:
+            return bool(self.user32.IsWindowVisible(ctypes.wintypes.HWND(int(hwnd))))
+        except Exception:
+            return False
+
+    def is_window_minimized(self, hwnd: int) -> bool:
+        """Returns True if `hwnd` is minimized/iconic via Win32 `IsIconic`."""
+        if not hwnd or sys.platform != "win32" or not self.user32:
+            return False
+        try:
+            return bool(self.user32.IsIconic(ctypes.wintypes.HWND(int(hwnd))))
+        except Exception:
+            return False
+
+    def get_top_root_hwnd_at_point(self, x: int, y: int) -> int:
+        """Resolves the top-level ancestor HWND under desktop coordinates `(x, y)` for occlusion checks."""
+        if sys.platform != "win32" or not self.user32:
+            return 0
+        try:
+            pt = ctypes.wintypes.POINT(int(x), int(y))
+            hit = self.user32.WindowFromPoint(pt)
+            if not hit:
+                return 0
+            root = self.user32.GetAncestor(hit, 2)  # GA_ROOT = 2
+            return int(root or hit or 0)
+        except Exception:
+            return 0
+
     def execute_keyboard(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """Executes `type` or `hotkey` action dict from DAGExecutor."""
         mode = str(args.get("mode", "type")).lower()
