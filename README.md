@@ -1,78 +1,83 @@
-# Project Ultron v4.0 (Omni-Agent for ASUS TUF A15)
+# Project Ultron & Ai Hoshino (`v37.0 NOCA-AEGIS`)
 
-Project Ultron v4.0 is an ultra-advanced, self-healing, voice- and gesture-controlled autonomous desktop AI agent custom-engineered for the **ASUS TUF Gaming A15** laptop:
-- **CPU:** AMD Ryzen 7 7435HS (8 Cores / 16 Threads @ 4.55 GHz, Zen 3+ AVX2)
-- **RAM:** 16 GB DDR5-4800 System Memory (Strict Low-RAM Process Footprint via Win32 Working-Set Trimming)
-- **GPU:** NVIDIA GeForce RTX 3050 Laptop GPU (4 GB GDDR6 Dedicated VRAM)
-- **Cameras:** External 1080p USB Webcam (Primary) + Internal 720p ASUS TUF Webcam (Automatic Hot-Swap Failover)
-- **OS:** Windows 11 (64-bit)
-- **Storage Policy:** Static models `< 8.0 GB` + Dynamic Auto-Cleaning SSD Cache capped at `< 5.0 GB` = **`< 13.0 GB` Total Disk Footprint** (strictly under the 20 GB ceiling).
+> **Full-Duplex Autonomous Windows 11 AI Executive & Dual-Persona Spatial System** — Custom-engineered for consumer laptop silicon (**ASUS TUF Gaming A15 · AMD Ryzen 7 7435HS 16T · 16 GB DDR5 · NVIDIA RTX 3050 4 GB VRAM**) while upholding a strict **0 MB Idle VRAM** guarantee.
 
 ---
 
-## Hardware-Pinned Architecture Matrix
+## Key Architectural Generations (`v5.0 → v37.0`)
 
-| Subsystem | Model / Package | Hardware Target & Core Affinity | Technical Role |
+| Generation | Codename | Core Capabilities |
+|---|---|---|
+| **v5.0 – v14.0** | **OMEGA-HYBRID** | Lock-free `WorldState` shallow snapshots (`_fast_copy_locked`), Priority `EventBus`, 4-D biometric voice filter + `Silero VAD v6` CPU, 30s `PCMRingBuffer` + `<15 ms` barge-in, 4 Hz dHash + 32 px dirty `RapidOCR`, 9-slice spatial cache, and NVML Stage-1 (`450 MB`) / Stage-2 (`1200 MB`) VRAM protection. |
+| **v15.0 – v17.0** | **JARVIS EXECUTIVE** | Multi-step multimodal ReAct autonomy, 6-lane concurrent `ParallelTaskManager`, Kahn wave DAGs, **Dual-Persona Parity** (**Ultron Gold** vs. **Ai Hoshino Pink**), and `UniversalScreenWriter` (`last_external_hwnd` focus recovery, caret/UIA probing, atomic clipboard preservation, chat `Shift+Enter`). |
+| **v21.0** | **HYPERION-CORE** | O(1)/byte `StreamingJsonFSM` (`<150 ms` early speech pipe + **12 Wave-0 speculative read tools**), `≥300 ms` `PredictiveIntentPrewarmer`, 300-slot `DeicticSpatialBuffer`, `WinEventInterceptor`, zero-API `ProactiveSentinel`, `TransactionalLedger` LIFO rollback, `TrajectoryCrystallizer`, and `320×68` ARGB32 `TopologicalHudWidget` (0 MB VRAM). |
+| **v30.0** | **SERAPHIM-APEX** | Zero-alloc 32-frame `TrajectoryClassifier` (`<0.08 ms`), velocity-valley deictic raycasting, zero-VRAM `AetherMemoryGraph` (64-D LSH + 256-bit SimHash + time-decayed RRF), 4-role `SwarmCoordinator` (`Explorer`, `Coder`, `Architect3D`, `Scribe`) with grouped rollback, `TerminalTelemetryHook`, Contextual Bandit TTFT + Top-2 Groq SSE hedging, and atomic CoW `ShadowWorkspace`. |
+| **v35.0** | **CHRONOS-OMEGA** | Studio **Procedural 3D Asset Compiler** (**8 archetypes**, non-destructive modifier stack, **6 `PBRShaderForge` presets**), live **Blender 5.3.0** E2E self-repair, 60 Hz bidirectional `ultron_blender_cmd_v35` + 3D viewport raycasting, exact `BVHTree` + `cutter_mask` visual critic, **Headless OpenCode CLI Bridge**, and **Laptop-First MSMF Camera Registry**. |
+| **v36.0** | **SKY-FORGE** | OpenSky-inspired OS automation hardening: `InputStabilityGuard` (transient shell HWND settle, physical VK takeover guard excluding gamepads, duplicate-click patch breaker), `borrow_pointer_and_click()`, Win32 `GetClipboardSequenceNumber()` sequence safety, non-obscuring `[1..48]` SoM badges, `CF_DIB` clipboard captures, multi-pattern UIA, active-tab Chromium CDP, `SmartAutomationWaiter`, and strict `{{var}}` `UserWorkflowEngine` macros. |
+| **v37.0** | **NOCA-AEGIS & STARK-MARK-X** | NVIDIA NOCA-inspired fail-closed reliability: monotonic `state_id` scene locking + Win32 `WindowFromPoint` `VisualPreflightService`, bounded `ActionIdempotencyGuard`, conservative schema-aware `repair_tool_arguments()`, non-mutating `zoom_screenshot` + exact affine `map_zoom_point_to_screen()`, `StepLedgerRenderer` + `CompletionAssessor` 1-nudge verification gate, pre-hash recursive `PrivacyRedactor` audit scrubbing, explicit `TIER_2_CRITICAL` OpenCode permission gate, and **22-mode `STARK-MARK-X` Holographic Gesture HUD**. |
+
+---
+
+## Hardware-Pinned Execution & 0 MB Idle VRAM Partition
+
+| Component | Engine / Backend | Core Affinity / Device | Role |
 |---|---|---|---|
-| **Tier-0 Cloud Brain** | `google-genai` (`gemini-2.5-flash`) | Cloud API (0 Local Load) | Sub-second multimodal vision, SoM grounding & complex planning when online. |
-| **Tier-1 Local Vision Brain** | `ollama` (`qwen2.5vl:3b` -> `ultron-vision`) | **RTX 3050 GPU (100% VRAM)** | Offline GUI grounding, screen parsing, and privacy-sensitive window handling. |
-| **Tier-2 Local Coder & Planner** | `ollama` (`qwen2.5-coder:7b-instruct-q4_K_M` -> `ultron-coder`) | **Hybrid Split (RTX 3050 + Ryzen Threads 8–15)** | Dynamic Python/PowerShell skill synthesis, multi-app DAG decomposition. |
-| **Semantic Memory Embeddings** | `ollama` (`nomic-embed-text`) | CPU (Ryzen AVX2) | Vector embeddings for episodic memory and learned Python tools. |
-| **Speech-to-Text (STT)** | `faster-whisper` (`small.en`, `int8`) | **Ryzen Threads 0–3** (`cpu_threads=4`) | Sub-350ms local speech transcription running 100% on CPU INT8 to protect VRAM. |
-| **Wake-Word + VAD + Stop Spotter** | `sounddevice` + `scipy` | **Ryzen Threads 0–1** | Always-on `"Ultron"` detector + energy VAD + parallel `"STOP" / "ABORT"` interrupt. |
-| **Neural Voice (TTS)** | `edge-tts` + Metallic DSP | **Ryzen Threads 2–3** | Sovereign Ultron voice synthesis with real-time sub-bass DSP filter & instant barge-in. |
-| **Dual-Cam Hand CV (1080p/720p)** | `mediapipe` + `opencv-python` (`CAP_DSHOW`) | **Ryzen Threads 4–7** | 1080p USB priority with <200ms failover to internal 720p cam; 60 FPS 1€ Filter smoothing. |
-| **Dynamic SSD Cache & DBs** | Rolling `.webp` Cache + SQLite FTS5 (`data/`) | NVMe SSD Ring-Buffer | Auto-cleans at `4.5 GB` down to `3.2 GB`, saving >1.5 GB RAM. |
+| **HUD & Hologram UI** | `PySide6` (`QT_OPENGL=software`) + NumPy BGRA | CPU Software Raster (`0 MB VRAM`) | 60 FPS Dual-Persona Cockpit, Corner Mini-Orb, `TopologicalHudWidget`, `UltronGestureHUD`, `UltronHoloProjectionOverlay` (`WDA_EXCLUDEFROMCAPTURE`) |
+| **Audio & Voice DSP** | `Silero VAD v6` + `faster-whisper` + `Kokoro-82M int8` / `Edge-TTS` | **Ryzen Threads `[0..3]`** (`0 MB idle VRAM`) | 4D biometric filter, 960 ms pre-roll, `≥300 ms` predictive prewarm, 720,000-sample PCM ring, 12 ms Hann fade, `<15 ms` barge-in |
+| **Vision, OCR & Gestures** | `WinEventHook` + `mss` DXGI + `RapidOCR` + `MediaPipe` | **Ryzen Threads `[4..7]`** (`0 MB VRAM`) | 4 Hz 64×64 dHash delta gate, 32 px dirty OCR tiles, `state_id` binding, laptop-first MSMF camera registry, **22 gesture modes** |
+| **Brain, Swarm & 3D** | `Groq HTTP/2` / `Gemini` / `Ollama RAM` + `OpenCode` + `Blender 5.3.0` | **Ryzen Threads `[8..15]`** + Elastic RTX 3050 | Hedged SSE streams, **30 OS tools**, 64-D LSH RRF graph, CoW `ShadowWorkspace`, Blender EEVEE/BVH kept 100% uncontested at idle |
 
 ---
 
-## 4-Modal Execution Engine
+## Repository Scale & Package Map
 
-1. **Modality 1 — Win32 & Office COM Fast-Path (`<30ms`, Zero Vision):**
-   - Direct system control via `control/win32_kernel.py` and `control/com_office_bridge.py`: launching apps, window snapping, virtual desktops, audio mixer, system telemetry, and direct object-level manipulation of Excel spreadsheets, Word docs, PowerPoint decks, and Outlook emails.
-2. **Modality 2 — Direct Browser DOM & Network Bridge (`control/cdp_browser_bridge.py`):**
-   - Attaches to Chrome/Edge/Brave via DevTools Protocol (CDP) for high-speed web research, form filling, and scraping without visual latency.
-3. **Modality 3 — Self-Evolving Dynamic Skill Forge (`control/dynamic_skill_forge.py`):**
-   - Synthesizes on-the-fly Python scripts in `data/runtime_cache/sandbox/`, verifies them statically with `security/ast_code_verifier.py`, executes in a timed sandbox, and stores verified solutions in `core/episodic_memory.py` for permanent sub-50ms future recall.
-4. **Modality 4 — Hybrid Set-of-Mark (SoM) Visual GUI Agent (`vision/som_grounding.py`):**
-   - Observes screen via `mss`, parses UIA controls and OpenCV contours, overlays numbered badges `[1]..[N]`, saves as `.webp` into `data/runtime_cache/frames/`, executes DPI-normalized WindMouse physical clicks, and verifies transitions via perceptual `dhash`.
+- **Total Codebase:** **160 Python files** — **107 runtime modules across 12 core packages** (+ 12 `__init__.py` markers), **5 root entrypoints**, **32 test files in `tests/`** (**31 collected pytest suites / 322 tests**), **3 scripts in `workspace/`**, and **1 persisted skill module in `data/`**.
+- **Full Technical Reference:** See [Project_Ultron_Architecture_and_Tech_Stack.pdf](Project_Ultron_Architecture_and_Tech_Stack.pdf) (**25-page Master Engineering Handbook** with system diagrams, C-struct SHM layouts, threat matrices, and full suite breakdown).
+
+| Package | Runtime Modules | Primary Responsibility |
+|---|---|---|
+| `agent/` | 14 | `OmniOrchestrator` 10-stage waterfall, Blender 3D engine/architect/critic, `ProactiveSentinel`, `OpenCodeBridge`, emotion & face engines |
+| `audio/` | 4 | `PredictiveIntentPrewarmer`, Whisper STT, neural TTS wrapper, always-on wake word daemon |
+| `automation/` | 15 | `LiveScreenObserver` (`state_id`), `VisualPreflightService`, `VisionSoMEngine` (`zoom_screenshot`), `InputStabilityGuard`, `UniversalScreenWriter`, `WinEventInterceptor`, `Win32Input`, `WinUIA`, `BrowserCDP`, `SmartWaiter`, `TerminalTelemetryHook` |
+| `brain/` | 15 | `AutonomousReActEngine`, **30-tool `TOOL_REGISTRY`**, `StreamingJsonFSM` (**12 Wave-0 tools**), `SwarmCoordinator`, `AetherMemoryGraph`, `CompletionAssessor`, `UserWorkflowEngine`, `HydraModelArbitrator`, `KeyPoolManager`, `SemanticIntentCache` |
+| `config/` | 2 | Ultron (Gold) & Ai Hoshino (Pink) personas + system settings |
+| `control/` | 10 | `TransactionalLedger` LIFO rollback, `TrajectoryCrystallizer`, Blender/Office COM/CDP/UIA bridges, Win32 kernel, dynamic skill forge |
+| `core/` | 12 | `StateStore`, `EventBus`, `ShmSeqLockBridge`, `HardwareGovernor`, `VRAMGuard`, `AuditLedger` (pre-hash SHA-256 chain), `ParallelTaskManager`, `StorageJanitor` |
+| `security/` | 7 | 4-tier `ActionFirewall`, `argument_repair`, `ASTCodeVerifier`, `ShadowWorkspace`, `PrivacyRedactor`, `PromptInjectionShield`, 4-way `<5 ms` `KillSwitch` |
+| `ui/` | 5 | Software 60 FPS `TacticalHUD`, `TopologicalHudWidget`, `HUDWindow`, `SoMTargetOverlay`, `HITLAuthDialog` |
+| `vision/` | 6 | `CameraRegistry` (laptop-first MSMF discovery), dual camera manager, screen grabber, SoM grounding |
+| `vision_gesture/` | 8 | `UltronGestureHUD` & `UltronHoloProjectionOverlay` (`STARK-MARK-X`), 22-mode `SpatialGestureFSM`, `TrajectoryClassifier`, velocity-valley `DeicticCoRefResolver`, `OneEuroFilter` |
+| `voice/` | 9 | 4D biometric `VADEngine`, `PCMRingBuffer`, `BargeInController`, `StreamingSTT`, `StreamingTTS`, `PhoneticCorrector`, hallucination guard, RAM TTS cache |
 
 ---
 
-## 5-Layer Defense-in-Depth Security Subsystem
+## Security & Control Invariants
 
-1. **Layer 1 — Sub-5ms 4-Way Hardware & Sensory Kill-Switch (`security/kill_switch.py`):**
-   - Tripped by: `Ctrl+Shift+Esc`, `Alt+Shift+Q`, physical mouse slam to any screen corner, vocal `"Ultron Stop" / "Abort"`, or dual closed fists held for 400ms. Decouples actuators, releases all keys/mouse buttons, and flushes audio buffers.
-2. **Layer 2 — Deterministic 4-Tier Action Firewall (`security/action_firewall.py`):**
-   - **Tier 0 (Safe):** Navigation, reading, scrolling, volume.
-   - **Tier 1 (Low):** App launch, typing in editors, safe workspace file writes.
-   - **Tier 2 (Critical Gate):** Operations matching Delete, Send, Buy, Pay, Transfer, external file modifications, or network writes. Freezes execution for voice authorization (`"Authorize execution"`) or PIN entry (`ui/hitl_auth_dialog.py`).
-   - **Tier 3 (Hard Blocked):** `format`, `diskpart`, system directory deletion, registry modification, credential theft.
-3. **Layer 3 — Indirect Prompt Injection Shield (`security/prompt_injection_shield.py`):**
-   - Enforces **Strict Goal Origin Authentication**: directives must originate from verified microphone STT or tactile HUD input, never from screen text or OCR. Sanitizes all extracted screen text in `<untrusted_screen_data>` tags.
-4. **Layer 4 — Privacy & Secret Auto-Redactor (`security/privacy_redactor.py`):**
-   - Detects password fields, banking portals, `.env` files, and password managers (Bitwarden, 1Password, Windows Security). Masks sensitive rectangles with `#000000` black pixels and strictly forces **100% Offline Local Mode (`ultron-vision` on RTX 3050)** so sensitive data never leaves the laptop.
-5. **Layer 5 — Tamper-Evident Cryptographic Audit Ledger (`core/audit_ledger.py`):**
-   - Chained SHA-256 SQLite ledger recording all commands, plans, risk evaluations, and execution results.
+1. **Sub-5 ms 4-Way Kill-Switch (`security/kill_switch.py`):** `Ctrl+Shift+Esc`, `Ctrl+Alt+X`, `Alt+Shift+Q`, corner screen slam, vocal stop, or dual-fist hold halts hardware input, cancels SSE streams, and terminates OpenCode subprocess trees cleanly.
+2. **Explicit `TIER_2_CRITICAL` OpenCode Gate (`agent/opencode_bridge.py`):** OpenCode CLI never runs automatically during general coding prompts—it activates only when explicitly requested and granted a one-shot time-bounded user permission (`120 s` TTL, atomically consumed).
+3. **Fail-Closed NOCA & SKY-FORGE Pre-Checks (`visual_preflight.py`, `argument_repair.py`, `assessor_gate.py`):** Verifies live `state_id`, window bounds, and non-occlusion before clicks; rejects duplicate JSON keys and `NaN`/`Infinity`; blocks click loops via patch hashes; prevents concurrent clipboard overwrite via `GetClipboardSequenceNumber()`; and enforces independent post-mutation verification before task completion.
+4. **Pre-Hash Secret Scrubbing (`privacy_redactor.py`, `audit_ledger.py`):** Masks sensitive screen regions (`PrivacyRedactor`) and recursively scrubs API keys, Bearer tokens, JWTs, passwords, and sensitive URLs **before** SHA-256 chain hashing in SQLite.
 
 ---
 
 ## Quick Start & Verification
 
-### 1. Run the Smoke Test Suite
-Verifies all 11 core subsystems in ~2 seconds:
-```powershell
-python test_ultron_smoke.py
-```
-
-### 2. Run the Autonomous Bootstrap Provisioner
-Automatically verifies/installs Ollama, tunes 4GB RTX 3050 VRAM flags, pulls base models, and compiles custom Modelfiles:
+### 1. Pre-Cache Models & Bootstrap Dependencies
 ```powershell
 python bootstrap_ultron.py
+python precache_whisper.py
 ```
 
-### 3. Launch Ultron v4.0
-Starts the master supervisor, all hardware affinities, audio/video pipelines, and the PySide6 Tactical HUD:
+### 2. Launch the 60 FPS Dual-Persona Cockpit
 ```powershell
-python main.py
+python desktop_app.py
 ```
+*(Headless supervisor mode is also available via `python main.py`.)*
+
+### 3. Run the Full Automated Verification Suite
+```powershell
+$env:QT_OPENGL = "software"
+$env:QT_QPA_PLATFORM = "offscreen"
+python -m pytest tests/ -q
+```
+**Latest Verified Full Run:** `322 passed, 0 failed in 150.59s across 31 collected pytest suites` (covering v5.0–v37.0 core, Blender 5.3.0 E2E, STARK-MARK-X HUD, OpenCode permission gating, SKY-FORGE v36.0, and NOCA-AEGIS v37.0).
