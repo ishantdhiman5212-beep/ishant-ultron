@@ -79,6 +79,10 @@ class GestureState:
     blender_raycast_target: str = ""
     dial_mode: str = "auto"
     radial_sector: int = -1
+    depth_cm: float = 0.0
+    clutch_active: bool = False
+    app_context: str = "desktop"
+    last_glyph: str = ""
 
 
 @dataclass

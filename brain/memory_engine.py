@@ -134,6 +134,9 @@ class MemoryEngine:
                 "INSERT INTO tab_history(title, url, visited_at) VALUES (?, ?, ?)",
                 (title[:240], url[:1024], time.time()),
             )
+            self._conn.execute(
+                "DELETE FROM tab_history WHERE id NOT IN (SELECT id FROM tab_history ORDER BY visited_at DESC LIMIT 2000);"
+            )
             self._conn.commit()
 
     def get_recent_tabs(self, limit: int = 10) -> List[Dict[str, Any]]:
@@ -167,19 +170,26 @@ class MemoryEngine:
                 (row_id, user_text, assistant_text, tags),
             )
             self._conn.commit()
-            try:
-                from brain.aether_memory_graph import aether_memory_graph
+        # Index outside SQLite lock to prevent nested cross-singleton lock contention
+        try:
+            from brain.aether_memory_graph import aether_memory_graph
 
-                aether_memory_graph.index_document(f"{user_text} | {assistant_text[:160]}", source="episode")
-            except Exception:
-                pass
-            return row_id
+            aether_memory_graph.index_document(f"{user_text} | {assistant_text[:160]}", source="episode")
+        except Exception:
+            pass
+        return row_id
+
+    _BM25_STOPWORDS = frozenset(
+        {"a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "for", "from", "how", "i", "in", "is", "it", "me", "my", "of", "on", "or", "that", "the", "this", "to", "was", "what", "when", "where", "who", "why", "with", "you"}
+    )
 
     def search_episodes_bm25(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
-        """Retrieves matching episodic memories ranked by SQLite FTS5 BM25."""
-        tokens = re.findall(r"[a-zA-Z0-9_]+", query or "")
-        if not tokens:
+        """Retrieves matching episodic memories ranked by SQLite FTS5 BM25 with stop-word filtering."""
+        raw_tokens = re.findall(r"[a-zA-Z0-9_]+", query or "")
+        if not raw_tokens:
             return []
+        meaningful = [t for t in raw_tokens if len(t) >= 2 and t.lower() not in self._BM25_STOPWORDS]
+        tokens = meaningful if meaningful else raw_tokens
         fts_query = " OR ".join(tokens[:8])
         with self._db_lock:
             try:

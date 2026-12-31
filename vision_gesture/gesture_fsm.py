@@ -28,6 +28,12 @@ import numpy as np
 from core.event_bus import EventPriority, event_bus
 from core.state_store import state_store
 from vision_gesture.one_euro_filter import VectorOneEuroFilter
+from vision_gesture.spatial_kinematics import (
+    AdaptiveHandCalibrator,
+    BallisticCurveMapper,
+    SpatialPose6DoF,
+    extract_pose_6dof,
+)
 from vision_gesture.trajectory_classifier import TrajectoryClassifier
 
 logger = logging.getLogger("Ultron.GestureFSM")
@@ -58,6 +64,12 @@ class GestureStateEnum(str, Enum):
     WINDOW_GRAB = "WINDOW_GRAB"
     THUMB_COMMAND = "THUMB_COMMAND"
     BIMANUAL_SPREAD = "BIMANUAL_SPREAD"
+    # HYPER-GESTURE APEX v38.0 Spatial Intelligence Primitives
+    PALM_CLUTCH_PAUSE = "PALM_CLUTCH_PAUSE"
+    AIR_GLYPH_RUNE = "AIR_GLYPH_RUNE"
+    RING_PINCH_ACTION = "RING_PINCH_ACTION"
+    PINKY_PINCH_VOICE = "PINKY_PINCH_VOICE"
+    BIMANUAL_STEERING_6DOF = "BIMANUAL_STEERING_6DOF"
 
 
 @dataclass(frozen=True)
@@ -78,6 +90,13 @@ class GestureFrameOutput:
     radial_sector: int = -1
     radial_center_xy: Optional[Tuple[float, float]] = None
     speed_px_s: float = 0.0
+    roll_delta_deg: float = 0.0
+    depth_cm: float = 0.0
+    palm_pitch_deg: float = 0.0
+    palm_yaw_deg: float = 0.0
+    palm_roll_deg: float = 0.0
+    glyph_name: str = ""
+    clutch_active: bool = False
 
 
 class SpatialGestureFSM:
@@ -146,6 +165,14 @@ class SpatialGestureFSM:
         self.cursor_trail: Deque[Tuple[float, float]] = deque(maxlen=14)
         self.latest_hands: List[List[Tuple[float, float, float]]] = []
         self.latest_handedness: List[int] = []
+
+        # HYPER-GESTURE APEX v38.0 Calibration, Ballistics, Clutch & Chord states
+        self.calibrator = AdaptiveHandCalibrator()
+        self.ballistics = BallisticCurveMapper()
+        self._clutch_locked_xy: Optional[Tuple[float, float]] = None
+        self._last_ring_pinch_ts: float = 0.0
+        self._last_pinky_pinch_ts: float = 0.0
+        self._last_pose_6dof: Optional[SpatialPose6DoF] = None
 
     @staticmethod
     def _dist3(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> float:
@@ -261,10 +288,14 @@ class SpatialGestureFSM:
             self._radial_active = False
             self._radial_sector = -1
             self._scroll_accum = 0.0
+            self._clutch_locked_xy = None
+            self._last_pose_6dof = None
+            self.ballistics.reset()
+            self.trajectory.reset_bimanual_steering()
             self.latest_hands = []
             self.latest_handedness = []
             self.cursor_trail.clear()
-            state_store.update_gesture(hand_detected=False, active_gesture="IDLE", radial_sector=-1)
+            state_store.update_gesture(hand_detected=False, active_gesture="IDLE", radial_sector=-1, clutch_active=False)
             return GestureFrameOutput(self.state, (0.0, 0.0), None, 1.0, modal_evt, modal_action=modal_evt)
 
         self._last_hand_seen_ts = now
@@ -304,6 +335,10 @@ class SpatialGestureFSM:
         anchor_y = 0.5 * (index_mcp[1] + middle_mcp[1])
         anchor_z = 0.5 * (index_mcp[2] + middle_mcp[2])
 
+        # 6-DoF Pose, depth, 5-finger curls & adaptive tilt calibration
+        pose_6d = extract_pose_6dof(pts, is_right=True)
+        self._last_pose_6dof = pose_6d
+
         # Active screen ROI mapping (0.15..0.85 normalized camera box -> full screen)
         norm_x = max(0.0, min(1.0, (anchor_x - 0.15) / 0.70))
         norm_y = max(0.0, min(1.0, (anchor_y - 0.15) / 0.70))
@@ -312,20 +347,46 @@ class SpatialGestureFSM:
 
         smooth_xyz = self.filter_3d.filter((raw_x, raw_y, anchor_z * 1000.0), timestamp=now, confidence=ptr_conf)
         cur_xy = (float(smooth_xyz[0]), float(smooth_xyz[1]))
-        pinch_ratio = self._dist3(thumb_tip, index_tip) / palm_scale
+        raw_pinch_ratio = self._dist3(thumb_tip, index_tip) / palm_scale
+        pinch_ratio = self.calibrator.compensate_pinch_ratio(raw_pinch_ratio, pose_6d)
         right_ratio = self._dist3(thumb_tip, middle_tip) / palm_scale
-
-        # Pre-pinch stabilization: damp micro-tremor when thumb & index begin closing (<14px steps)
-        if not self._pinch_active and self.pinch_enter_ratio < pinch_ratio <= 0.45 and self._prev_cursor_xy is not None:
-            step_d = math.hypot(cur_xy[0] - self._prev_cursor_xy[0], cur_xy[1] - self._prev_cursor_xy[1])
-            if step_d < 14.0:
-                cur_xy = (
-                    0.72 * self._prev_cursor_xy[0] + 0.28 * cur_xy[0],
-                    0.72 * self._prev_cursor_xy[1] + 0.28 * cur_xy[1],
-                )
 
         dt_frame = max(0.004, now - self._last_frame_ts) if self._last_frame_ts > 0.0 else 0.016
         self._last_frame_ts = now
+
+        # Virtual Trackpad Clutch: dorsal flip or side-edge slice freezes cursor safely to reposition hand
+        if (
+            left_pts is None
+            and not self._pinch_active
+            and pose_6d is not None
+            and (pose_6d.is_back_clutch or pose_6d.is_edge_clutch)
+        ):
+            if self._clutch_locked_xy is None:
+                self._clutch_locked_xy = self._last_cursor_xy if self._last_cursor_xy != (0.0, 0.0) else cur_xy
+            locked = self._clutch_locked_xy
+            self._prev_cursor_xy = locked
+            self.state = GestureStateEnum.PALM_CLUTCH_PAUSE
+            return self._emit_output(locked, None, pinch_ratio, "palm_clutch_pause", 0, "palm_clutch_pause", 0, (0.0, 0.0), clutch_active=True)
+        self._clutch_locked_xy = None
+
+        # Pre-pinch stabilization + closure velocity lock + slow-speed surgical damping
+        if not self._pinch_active and self._prev_cursor_xy is not None:
+            cur_xy, _pre_locked = self.ballistics.stabilize_point(
+                cur_xy,
+                self._prev_cursor_xy,
+                pinch_ratio,
+                now,
+                self.pinch_enter_ratio,
+                dt_frame,
+            )
+            if self.pinch_enter_ratio < pinch_ratio <= 0.45:
+                step_d = math.hypot(cur_xy[0] - self._prev_cursor_xy[0], cur_xy[1] - self._prev_cursor_xy[1])
+                if step_d < 14.0:
+                    cur_xy = (
+                        0.72 * self._prev_cursor_xy[0] + 0.28 * cur_xy[0],
+                        0.72 * self._prev_cursor_xy[1] + 0.28 * cur_xy[1],
+                    )
+
         dx_px = cur_xy[0] - self._prev_cursor_xy[0] if self._prev_cursor_xy is not None else 0.0
         dy_px = cur_xy[1] - self._prev_cursor_xy[1] if self._prev_cursor_xy is not None else 0.0
         self._last_speed_px_s = math.hypot(dx_px, dy_px) / dt_frame
@@ -340,6 +401,9 @@ class SpatialGestureFSM:
         zoom_ticks = 0
         click_xy: Optional[Tuple[float, float]] = None
 
+        if not self._pinch_active and pinch_ratio >= 0.55:
+            self.calibrator.update_hover_baseline(raw_pinch_ratio, palm_scale, pose_6d)
+
         # --- Spatio-Temporal 32-Frame Trajectory Classifier (SERAPHIM-APEX v30.0) ---
         traj = self.trajectory.update(pts, left_pts, now)
         if traj.gesture_name != "PALM_HALO_FREEZE":
@@ -350,8 +414,22 @@ class SpatialGestureFSM:
             if self._halo_locked_xy is None:
                 self._halo_locked_xy = cur_xy
             cur_xy = self._halo_locked_xy
+            halo_evt = "palm_halo_freeze"
+            halo_modal = "palm_halo_freeze"
+            halo_click: Optional[Tuple[float, float]] = None
+            if not self._pinch_active and pinch_ratio <= self.pinch_enter_ratio:
+                self._pinch_active = True
+                self._pinch_start_ts = now
+                halo_evt = "halo_pinch_down"
+                halo_click = cur_xy
+            elif self._pinch_active and pinch_ratio >= self.pinch_exit_ratio:
+                self._pinch_active = False
+                halo_evt = "left_click"
+                halo_click = cur_xy
+                if self.on_click_callback:
+                    self.on_click_callback(int(cur_xy[0]), int(cur_xy[1]), "left")
             self.state = GestureStateEnum.PALM_HALO_FREEZE
-            return self._emit_output(cur_xy, None, pinch_ratio, "palm_halo_freeze", 0, "palm_halo_freeze", 0, (0.0, 0.0), halo_frozen=True)
+            return self._emit_output(cur_xy, halo_click, pinch_ratio, halo_evt, 0, halo_modal, 0, (0.0, 0.0), halo_frozen=True)
 
         if traj.gesture_name == "BIMANUAL_CLAP_MERGE":
             self.state = GestureStateEnum.BIMANUAL_CLAP_MERGE
@@ -374,6 +452,22 @@ class SpatialGestureFSM:
             self.state = GestureStateEnum.AIR_LASSO_CIRCLE
             return self._emit_output(cur_xy, None, pinch_ratio, traj.event_name, 0, "circle_to_analyze", 0, (dx_px, dy_px), lasso_bbox=traj.bbox)
 
+        if traj.gesture_name == "AIR_GLYPH_RUNE":
+            self.state = GestureStateEnum.AIR_GLYPH_RUNE
+            return self._emit_output(
+                cur_xy,
+                None,
+                pinch_ratio,
+                traj.event_name,
+                0,
+                f"glyph_{traj.direction}",
+                0,
+                (dx_px, dy_px),
+                lasso_bbox=traj.bbox,
+                direction=traj.direction,
+                glyph_name=traj.glyph_name,
+            )
+
         if traj.gesture_name == "BIMANUAL_SPREAD":
             self.state = GestureStateEnum.BIMANUAL_SPREAD
             return self._emit_output(cur_xy, None, pinch_ratio, traj.event_name, 0, "task_view_spread", 0, (dx_px, dy_px))
@@ -392,7 +486,7 @@ class SpatialGestureFSM:
                 direction=traj.direction,
             )
 
-        if traj.gesture_name == "AIR_DIAL_ROTARY" and abs(traj.dial_delta_deg) >= 3.5:
+        if traj.gesture_name == "AIR_DIAL_ROTARY" and abs(traj.dial_delta_deg) >= 3.5 and self.state != GestureStateEnum.DRAGGING:
             self._suppress_release_click = True
             self._dial_accum_deg += traj.dial_delta_deg
             self.state = GestureStateEnum.AIR_DIAL_ROTARY
@@ -409,22 +503,51 @@ class SpatialGestureFSM:
             l_palm = max(1e-4, self._dist3(left_pts[0], left_pts[9]))
             l_pinch = self._dist3(left_pts[4], left_pts[8]) / l_palm
 
-            # 1) Dual-Pinch Spread -> 3D Zoom
+            # 1) Dual-Pinch Spread / Steering 6-DoF Roll -> 3D Zoom & CAD Roll
             if pinch_ratio <= self.pinch_exit_ratio and l_pinch <= self.pinch_exit_ratio:
                 l_knuckle = (0.5 * (left_pts[5][0] + left_pts[9][0]), 0.5 * (left_pts[5][1] + left_pts[9][1]))
                 spread = math.hypot(anchor_x - l_knuckle[0], anchor_y - l_knuckle[1])
+                steer_deg = self.trajectory.update_bimanual_steering(
+                    np.asarray(pts, dtype=np.float32),
+                    np.asarray(left_pts, dtype=np.float32),
+                )
+                d_spread = 0.0
                 if self._dual_spread_prev is not None:
                     d_spread = spread - self._dual_spread_prev
                     if abs(d_spread) >= 0.012:
                         zoom_ticks = max(-6, min(6, int(round(d_spread * 120.0))))
                         modal_action = "wheel_zoom"
                 self._dual_spread_prev = spread
-                self.state = GestureStateEnum.ZOOM_3D
+                if abs(steer_deg) >= 2.2 and (zoom_ticks == 0 or (abs(steer_deg) >= 4.0 and abs(steer_deg) > abs(d_spread) * 220.0)):
+                    self.state = GestureStateEnum.BIMANUAL_STEERING_6DOF
+                    zoom_ticks = 0
+                    modal_action = "bimanual_steer_roll"
+                    event_name = "bimanual_steer_roll"
+                    self._push_blender_shm_cmd(
+                        1,
+                        axis_mask=0x04,
+                        delta_vec=(0.0, 0.0, steer_deg * 0.017453),
+                        dial_deg=float(steer_deg),
+                        screen_xy=(int(round(cur_xy[0])), int(round(cur_xy[1]))),
+                    )
+                else:
+                    self.state = GestureStateEnum.ZOOM_3D
                 if self._active_left_mode:
                     modal_action = f"mmb_{self._active_left_mode}_end"
                     self._active_left_mode = ""
-                return self._emit_output(cur_xy, click_xy, pinch_ratio, event_name, scroll_clicks, modal_action, zoom_ticks, (dx_px, dy_px))
+                return self._emit_output(
+                    cur_xy,
+                    click_xy,
+                    pinch_ratio,
+                    event_name,
+                    scroll_clicks,
+                    modal_action,
+                    zoom_ticks,
+                    (dx_px, dy_px),
+                    roll_delta_deg=steer_deg,
+                )
             self._dual_spread_prev = None
+            self.trajectory.reset_bimanual_steering()
 
             # 2) Left Fist -> Edge-latched MMB Orbit
             if self._is_fist(left_pts):
@@ -455,6 +578,7 @@ class SpatialGestureFSM:
             modal_action = "mmb_orbit_end" if self._active_left_mode == "orbit" else "shift_mmb_pan_end"
             self._active_left_mode = ""
         self._dual_spread_prev = None
+        self.trajectory.reset_bimanual_steering()
 
         # --- Right-hand 3-Finger Sculpt Modal (edge-latched) ---
         if self._is_three_finger_sculpt(pts, palm_scale):
@@ -573,6 +697,32 @@ class SpatialGestureFSM:
                 event_name = "right_click"
                 if self.on_click_callback:
                     self.on_click_callback(int(click_xy[0]), int(click_xy[1]), "right")
+            elif (
+                left_pts is None
+                and right_ratio > self.pinch_exit_ratio
+                and self._dist3(wrist, index_tip) / palm_scale >= 1.25
+                and self._dist3(wrist, middle_tip) / palm_scale >= 1.25
+                and self._dist3(thumb_tip, pts[16]) / palm_scale <= 0.28
+                and (now - self._last_ring_pinch_ts) >= 0.65
+            ):
+                self._two_finger_prev_xy = None
+                self._last_ring_pinch_ts = now
+                self.state = GestureStateEnum.RING_PINCH_ACTION
+                event_name = "ring_pinch_action"
+                modal_action = "ring_chord_copy_or_extrude"
+            elif (
+                left_pts is None
+                and right_ratio > self.pinch_exit_ratio
+                and self._dist3(wrist, index_tip) / palm_scale >= 1.25
+                and self._dist3(wrist, middle_tip) / palm_scale >= 1.25
+                and self._dist3(thumb_tip, pts[20]) / palm_scale <= 0.28
+                and (now - self._last_pinky_pinch_ts) >= 0.85
+            ):
+                self._two_finger_prev_xy = None
+                self._last_pinky_pinch_ts = now
+                self.state = GestureStateEnum.PINKY_PINCH_VOICE
+                event_name = "pinky_pinch_voice"
+                modal_action = "voice_ptt_summon"
             elif pinch_ratio > self.pinch_exit_ratio and right_ratio > self.pinch_exit_ratio and self._is_two_finger_scroll_posture(pts, palm_scale):
                 self.state = GestureStateEnum.SCROLLING
                 mid_xy = (0.5 * (index_tip[0] + middle_tip[0]), 0.5 * (index_tip[1] + middle_tip[1]))
@@ -634,6 +784,34 @@ class SpatialGestureFSM:
 
         return self._emit_output(cur_xy, click_xy, pinch_ratio, event_name, scroll_clicks, modal_action, zoom_ticks, (dx_px, dy_px))
 
+    def predict_interpolated_cursor(self, dt_ahead: float) -> Optional[GestureFrameOutput]:
+        """Sub-frame 120 Hz Taylor dead-reckoning cursor interpolation between 30/60 FPS camera captures."""
+        if dt_ahead <= 0.004 or dt_ahead > 0.042:
+            return None
+        if self.state not in (
+            GestureStateEnum.HOVER,
+            GestureStateEnum.DRAGGING,
+            GestureStateEnum.ORBIT_3D,
+            GestureStateEnum.PAN_3D,
+        ):
+            return None
+        if not (25.0 <= self._last_speed_px_s <= 2600.0):
+            return None
+        pred = self.filter_3d.predict(dt_ahead, decay_hz=55.0)
+        if pred is None:
+            return None
+        cx = max(0.0, min(float(self.screen_w), float(pred[0])))
+        cy = max(0.0, min(float(self.screen_h), float(pred[1])))
+        if math.hypot(cx - self._last_cursor_xy[0], cy - self._last_cursor_xy[1]) < 0.8:
+            return None
+        return GestureFrameOutput(
+            state=self.state,
+            cursor_xy=(cx, cy),
+            click_xy=None,
+            pinch_ratio=1.0,
+            speed_px_s=round(self._last_speed_px_s, 1),
+        )
+
     @staticmethod
     def _push_blender_shm_cmd(
         op_code: int,
@@ -675,8 +853,16 @@ class SpatialGestureFSM:
         halo_frozen: bool = False,
         radial_sector: int = -1,
         radial_center_xy: Optional[Tuple[float, float]] = None,
+        roll_delta_deg: float = 0.0,
+        glyph_name: str = "",
+        clutch_active: bool = False,
     ) -> GestureFrameOutput:
         self._last_cursor_xy = cur_xy
+        p6 = self._last_pose_6dof
+        depth_cm = p6.depth_cm if p6 is not None else 0.0
+        pitch_deg = p6.pitch_deg if p6 is not None else 0.0
+        yaw_deg = p6.yaw_deg if p6 is not None else 0.0
+        roll_deg = p6.roll_deg if p6 is not None else 0.0
         state_store.update_gesture(
             enabled=True,
             hand_detected=True,
@@ -688,6 +874,9 @@ class SpatialGestureFSM:
             lframe_bbox=lframe_bbox,
             halo_frozen=bool(halo_frozen),
             radial_sector=int(radial_sector),
+            depth_cm=depth_cm,
+            clutch_active=bool(clutch_active),
+            last_glyph=glyph_name or state_store.snapshot().gesture.last_glyph,
         )
         return GestureFrameOutput(
             state=self.state,
@@ -706,4 +895,11 @@ class SpatialGestureFSM:
             radial_sector=int(radial_sector),
             radial_center_xy=radial_center_xy,
             speed_px_s=round(self._last_speed_px_s, 1),
+            roll_delta_deg=round(float(roll_delta_deg), 2),
+            depth_cm=depth_cm,
+            palm_pitch_deg=pitch_deg,
+            palm_yaw_deg=yaw_deg,
+            palm_roll_deg=roll_deg,
+            glyph_name=glyph_name,
+            clutch_active=bool(clutch_active),
         )

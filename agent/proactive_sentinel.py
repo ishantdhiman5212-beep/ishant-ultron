@@ -30,7 +30,8 @@ logger = logging.getLogger("Ultron.ProactiveSentinel")
 _PYTHON_TB_LINE_RE = re.compile(r'File\s+"([^"]+)"\s*,\s*line\s*(\d+)', re.I)
 _EXCEPTION_RE = re.compile(
     r"\b(SyntaxError|TypeError|ValueError|KeyError|AttributeError|IndexError|"
-    r"NameError|ImportError|ModuleNotFoundError|AssertionError|RuntimeError|ZeroDivisionError|FAILED)\b(?::\s*([^\n]{0,120}))?"
+    r"NameError|ImportError|ModuleNotFoundError|FileNotFoundError|OSError|PermissionError|"
+    r"TimeoutError|ConnectionError|ReferenceError|AssertionError|RuntimeError|ZeroDivisionError|FAILED)\b(?::\s*([^\n]{0,120}))?"
 )
 _COMPLETION_RE = re.compile(
     r"\b(?:successfully installed|finished\s+in\s+\d|render\s+complete|frame\s+\d+\s+saved|"

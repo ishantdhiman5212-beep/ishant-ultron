@@ -25,6 +25,7 @@ import math
 import time
 import random
 import logging
+from logging.handlers import RotatingFileHandler
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -78,7 +79,7 @@ log_dir = settings.DATA_ROOT / "runtime_cache"
 log_dir.mkdir(parents=True, exist_ok=True)
 log_file = log_dir / "ultron_desktop.log"
 
-_log_handlers: List[logging.Handler] = [logging.FileHandler(str(log_file), encoding="utf-8")]
+_log_handlers: List[logging.Handler] = [RotatingFileHandler(str(log_file), maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")]
 if sys.stdout is not None:
     _log_handlers.insert(0, logging.StreamHandler(sys.stdout))
 
@@ -4198,6 +4199,13 @@ class UltronDesktopApp(QMainWindow):
             self._chat_scroll_anims.clear()
             live_screen_vision.stop()
             live_screen_observer.stop()
+            jhud = getattr(self, "_jarvis_hud", None)
+            if jhud is not None:
+                try:
+                    jhud.close()
+                except Exception:
+                    pass
+                self._jarvis_hud = None
             if hasattr(self, "mini_orb"):
                 self.mini_orb.timer.stop()
                 self.mini_orb.close()

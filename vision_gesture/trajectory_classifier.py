@@ -45,6 +45,8 @@ class TrajectoryEvent:
     direction: str = ""
     halo_freeze: bool = False
     trigger_analyze: bool = False
+    glyph_name: str = ""
+    roll_delta_deg: float = 0.0
 
 
 def _to_screen_xy(nx: float, ny: float, screen_w: int, screen_h: int) -> Tuple[int, int]:
@@ -110,6 +112,8 @@ class TrajectoryClassifier:
         self._thumb_hold_frames: int = 0
         self._last_thumb_dir: str = ""
         self._last_lframe_ts: float = 0.0
+        self._last_glyph_ts: float = 0.0
+        self._bimanual_axis_deg: Optional[float] = None
         self._last_metrics = np.zeros((), dtype=TRAJECTORY_METRIC_DTYPE)
 
     def reset(self) -> None:
@@ -118,6 +122,114 @@ class TrajectoryClassifier:
         self._dial_ref_deg = None
         self._thumb_hold_frames = 0
         self._last_thumb_dir = ""
+        self._bimanual_axis_deg = None
+
+    def update_bimanual_steering(self, r_pts: np.ndarray, l_pts: np.ndarray) -> float:
+        """Computes signed two-hand steering wheel roll delta (deg) when both hands hold pinch/wheel."""
+        rk = 0.5 * (r_pts[5, :2] + r_pts[9, :2])
+        lk = 0.5 * (l_pts[5, :2] + l_pts[9, :2])
+        dx = float(rk[0] - lk[0])
+        dy = float(rk[1] - lk[1])
+        if math.hypot(dx, dy) < 0.08:
+            return 0.0
+        ang = math.degrees(math.atan2(dy, dx))
+        if self._bimanual_axis_deg is None:
+            self._bimanual_axis_deg = ang
+            return 0.0
+        delta = ((ang - self._bimanual_axis_deg + 180.0) % 360.0) - 180.0
+        if abs(delta) >= 2.2:
+            self._bimanual_axis_deg = ang
+            return round(delta, 2)
+        return 0.0
+
+    def reset_bimanual_steering(self) -> None:
+        self._bimanual_axis_deg = None
+
+    @staticmethod
+    def classify_air_glyph(tips: np.ndarray, ts_seq: np.ndarray, now: float) -> Tuple[str, str]:
+        """
+        Pure-NumPy geometric unistroke air-rune classifier (<0.05 ms CPU).
+        Detects deliberate open single-index trajectories within 600ms:
+          - ('CHECKMARK', 'confirm')
+          - ('CARET_UP',  'maximize')
+          - ('ZIGZAG_Z',  'undo')
+        Returns `("", "")` for short pauses, simple straight lines, or closed loops.
+        """
+        mask = (now - ts_seq) <= 0.65
+        if int(np.sum(mask)) < 8:
+            return "", ""
+        pts = tips[mask]
+        ts_w = ts_seq[mask]
+        diffs = np.diff(pts, axis=0)
+        seg_lens = np.linalg.norm(diffs, axis=1)
+        total_len = float(np.sum(seg_lens))
+        if total_len < 0.24:
+            return "", ""
+        span_t = max(0.05, float(ts_w[-1] - ts_w[0]))
+        if (total_len / span_t) < 0.85:
+            return "", ""
+
+        span_xy = pts.max(axis=0) - pts.min(axis=0)
+        if float(span_xy[0]) < 0.09 or float(span_xy[1]) < 0.055:
+            return "", ""
+
+        # Reject closed loops (handled cleanly by AIR_LASSO_CIRCLE)
+        end_dist = float(np.linalg.norm(pts[-1] - pts[0]))
+        if end_dist < 0.35 * max(float(span_xy[0]), float(span_xy[1])):
+            return "", ""
+
+        # Arc-length resample to N=12 uniform vertices for scale/speed invariance
+        cum = np.concatenate(([0.0], np.cumsum(seg_lens)))
+        targets = np.linspace(0.0, total_len, 12)
+        rx = np.interp(targets, cum, pts[:, 0])
+        ry = np.interp(targets, cum, pts[:, 1])
+        rs = np.column_stack((rx, ry))
+
+        # 1) ZIGZAG_Z ('undo'): top-right peak idx_tr before bottom-left valley idx_bl
+        # In Y-down screen space: top half has smaller Y, bottom half has larger Y
+        y_mid = 0.5 * (float(rs[:, 1].min()) + float(rs[:, 1].max()))
+        x_span = max(1e-4, float(rs[:, 0].max() - rs[:, 0].min()))
+        y_span = max(1e-4, float(rs[:, 1].max() - rs[:, 1].min()))
+
+        tr_idx = int(np.argmax(rs[:8, 0]))
+        bl_rel = int(np.argmin(rs[max(tr_idx + 1, 2):, 0]))
+        bl_idx = max(tr_idx + 1, 2) + bl_rel
+        if 2 <= tr_idx <= 6 and tr_idx + 2 <= bl_idx <= 9:
+            s1 = rs[tr_idx] - rs[0]
+            s2 = rs[bl_idx] - rs[tr_idx]
+            s3 = rs[-1] - rs[bl_idx]
+            if (
+                s1[0] >= 0.45 * x_span
+                and abs(s1[1]) <= 0.45 * float(s1[0])
+                and s2[0] <= -0.45 * x_span
+                and s2[1] >= 0.45 * y_span
+                and s3[0] >= 0.45 * x_span
+                and abs(s3[1]) <= 0.45 * float(s3[0])
+            ):
+                return "ZIGZAG_Z", "undo"
+
+        # 2) CHECKMARK ('confirm'): bottom apex inside [2..8], down-right then sharper up-right
+        bot_idx = int(np.argmax(rs[:, 1]))
+        if 2 <= bot_idx <= 8 and rs[0, 0] < rs[bot_idx, 0] < rs[-1, 0]:
+            v1 = rs[bot_idx] - rs[0]
+            v2 = rs[-1] - rs[bot_idx]
+            if v1[0] > 0.02 and v1[1] > 0.025 and v2[0] > 0.03 and v2[1] < -0.04:
+                n1 = float(np.linalg.norm(v1))
+                n2 = float(np.linalg.norm(v2))
+                cos_turn = float(np.dot(v1, v2) / max(1e-6, n1 * n2))
+                if cos_turn <= 0.55 and n2 >= 0.85 * n1 and rs[-1, 1] <= rs[0, 1] + 0.25 * y_span:
+                    return "CHECKMARK", "confirm"
+
+        # 3) CARET_UP ('maximize'): top apex (min Y) inside [3..8], up-right then down-right
+        top_idx = int(np.argmin(rs[:, 1]))
+        if 3 <= top_idx <= 8 and rs[0, 0] < rs[top_idx, 0] < rs[-1, 0]:
+            v1 = rs[top_idx] - rs[0]
+            v2 = rs[-1] - rs[top_idx]
+            if v1[0] > 0.03 and v1[1] < -0.04 and v2[0] > 0.03 and v2[1] > 0.04:
+                if abs(float(rs[-1, 1]) - float(rs[0, 1])) <= 0.45 * y_span:
+                    return "CARET_UP", "maximize"
+
+        return "", ""
 
     @staticmethod
     def _finger_extended(pts: np.ndarray, mcp_i: int, tip_i: int, palm: float, thresh: float = 1.32) -> bool:
@@ -332,8 +444,9 @@ class TrajectoryClassifier:
         mid_ext = self._finger_extended(r_pts, 9, 12, palm_r)
         rng_ext = self._finger_extended(r_pts, 13, 16, palm_r)
         pnk_curled = self._finger_curled(r_pts, 17, 20, palm_r)
-        if idx_ext and mid_ext and rng_ext and pnk_curled and (now - self._last_swipe_ts) >= 0.25:
-            if abs(vx) > 1.4 and abs(vx) > abs(vy) * 1.25:
+        if idx_ext and mid_ext and rng_ext and pnk_curled and (now - self._last_swipe_ts) >= 0.25 and len(r_seq) >= 2:
+            step_dx = abs(float(r_seq[-1, 0, 0] - r_seq[-2, 0, 0]))
+            if abs(vx) > 1.4 and step_dx >= 0.045 and abs(vx) > abs(vy) * 1.25:
                 self._last_swipe_ts = now
                 direction = "right" if vx > 0.0 else "left"
                 self._dial_ref_deg = None
@@ -377,8 +490,36 @@ class TrajectoryClassifier:
                             trigger_analyze=True,
                         )
 
+        # 6b) AIR_GLYPH_RUNE: open unistroke spatial runes ('CHECKMARK', 'ZIGZAG_Z', 'CARET_UP')
+        pinch_dist_check = float(np.linalg.norm(r_pts[8] - r_pts[4])) / palm_r
+        if (
+            idx_ext
+            and pinch_dist_check > 0.44
+            and self._finger_curled(r_pts, 9, 12, palm_r)
+            and self._finger_curled(r_pts, 13, 16, palm_r)
+            and self._finger_curled(r_pts, 17, 20, palm_r)
+            and len(r_seq) >= 8
+            and (now - self._last_glyph_ts) >= 0.75
+        ):
+            tips = r_seq[:, 8, :2]
+            g_name, g_dir = self.classify_air_glyph(tips, r_ts, now)
+            if g_name:
+                self._last_glyph_ts = now
+                min_xy = tips.min(axis=0)
+                max_xy = tips.max(axis=0)
+                x1, y1 = _to_screen_xy(float(min_xy[0]), float(min_xy[1]), self.screen_w, self.screen_h)
+                x2, y2 = _to_screen_xy(float(max_xy[0]), float(max_xy[1]), self.screen_w, self.screen_h)
+                self.right_ring.clear()
+                return TrajectoryEvent(
+                    gesture_name="AIR_GLYPH_RUNE",
+                    event_name=f"glyph_{g_dir}",
+                    bbox=(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)),
+                    direction=g_dir,
+                    glyph_name=g_name,
+                )
+
         # 7) AIR_DIAL_ROTARY: right pinch + >= 3.5° wrist/pinch roll deadband hysteresis
-        pinch_dist = float(np.linalg.norm(r_pts[8] - r_pts[4])) / palm_r
+        pinch_dist = pinch_dist_check
         mid_pinch = float(np.linalg.norm(r_pts[12] - r_pts[4])) / palm_r
         if pinch_dist <= 0.42 and mid_pinch > 0.42:
             if self._dial_ref_deg is None:

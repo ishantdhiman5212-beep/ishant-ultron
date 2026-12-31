@@ -248,6 +248,42 @@ class ReflexRouter:
                 return task_manager.describe_active_tasks()
             except Exception:
                 return None
+        if low in ("battery", "battery level", "battery status", "charge status", "check battery", "how much battery"):
+            try:
+                import psutil
+
+                bat = psutil.sensors_battery() if hasattr(psutil, "sensors_battery") else None
+                if bat is None:
+                    return "Running on direct AC power with no battery sensor reported, Ishu."
+                plug = "charging on AC" if bat.power_plugged else "on battery"
+                return f"Battery is at {int(round(bat.percent))} percent, {plug}, Ishu."
+            except Exception:
+                return None
+        if low in ("check vram", "vram usage", "ram usage", "memory usage", "system status", "system health"):
+            try:
+                import psutil
+                from core.hardware_governor import hardware_governor
+
+                ram_mb = psutil.Process().memory_info().rss / (1024.0 * 1024.0)
+                cpu_pct = psutil.cpu_percent(interval=None)
+                vram = hardware_governor.get_rtx3050_vram_mb()
+                used_v = float(vram.get("used_mb", 0.0))
+                return (
+                    f"System health nominal, Ishu: CPU at {cpu_pct:.0f} percent, "
+                    f"Ultron RAM at {ram_mb:.0f} megabytes, and RTX 3050 VRAM at {used_v:.0f} megabytes."
+                )
+            except Exception:
+                return None
+        if low in ("any alerts", "pending alerts", "staged alerts", "what did you catch"):
+            try:
+                from core.state_store import state_store
+
+                staged = getattr(state_store.snapshot().brain, "staged_proactive_action", None)
+                if isinstance(staged, dict) and (staged.get("summary") or staged.get("prompt")):
+                    return f"Pending alert, Ishu: {staged.get('summary') or staged.get('prompt')}"
+                return "No pending alerts right now, Ishu. Sentinel is watching cleanly."
+            except Exception:
+                return None
         return None
 
     def route(self, text: str) -> ReflexMatch:

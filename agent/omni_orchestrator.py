@@ -117,6 +117,7 @@ class OmniOrchestrator:
         self._seraphim_events_bound = True
         try:
             event_bus.subscribe("gesture/circle_to_analyze", self._on_circle_to_analyze)
+            event_bus.subscribe("gesture/lframe_capture", self._on_circle_to_analyze)
             event_bus.subscribe("sentinel/flick_confirm", self._on_flick_confirm)
             event_bus.subscribe("gesture/stark_voice_trigger", self._on_stark_voice_trigger)
         except Exception:
@@ -139,12 +140,36 @@ class OmniOrchestrator:
         payload = event.payload if hasattr(event, "payload") else event
         if not isinstance(payload, dict) or not payload.get("bbox"):
             return
-        bbox = payload["bbox"]
+        bbox = tuple(int(v) for v in payload["bbox"])
         try:
             from core.state_store import state_store
+            from vision_gesture.deictic_resolver import deictic_resolver
 
-            state_store.update_brain(swarm_blackboard={"circle_lasso_bbox": bbox})
-            event_bus.publish("ui/hud_banner", {"msg": f"CIRCLE_TO_ANALYZE {bbox}"}, source="orchestrator")
+            reg = deictic_resolver.resolve_region_bbox(bbox)
+            ocr_txt = str(reg.get("ocr_text") or "").strip()
+            uia_name = str(((reg.get("uia_element") or {}).get("name")) or "").strip()
+            board = {"circle_lasso_bbox": bbox}
+            if ocr_txt:
+                board["circle_lasso_ocr"] = ocr_txt
+            state_store.update_brain(swarm_blackboard=board)
+            if ocr_txt or uia_name:
+                summary = f"Lasso: {ocr_txt[:90]}" if ocr_txt else f"Lasso target: {uia_name[:60]}"
+                state_store.update_desktop(under_cursor_element=summary)
+            low_ocr = ocr_txt.lower()
+            if ocr_txt and any(tok in low_ocr for tok in ("error", "exception", "traceback", "failed")):
+                if getattr(state_store.snapshot().brain, "staged_proactive_action", None) is None:
+                    state_store.update_brain(
+                        staged_proactive_action={
+                            "source": "gesture_region_ocr",
+                            "summary": ocr_txt[:120],
+                            "action_prompt": f"Explain and fix the error shown in this captured screen region: {ocr_txt[:400]}",
+                        }
+                    )
+            event_bus.publish(
+                "ui/hud_banner",
+                {"msg": f"CIRCLE_TO_ANALYZE {bbox}" + (f" [{ocr_txt[:42]}]" if ocr_txt else "")},
+                source="orchestrator",
+            )
         except Exception:
             pass
 
@@ -531,6 +556,9 @@ class OmniOrchestrator:
                 el_name = str(uia_el.get("name") or "").strip()
                 if el_name:
                     cortex_input = f"{raw_full} [deictic_target='{el_name}' @ ({deictic['cursor_x']},{deictic['cursor_y']})]"
+                reg_ocr = str(((deictic.get("region_capture") or {}).get("ocr_text")) or "").strip()
+                if reg_ocr:
+                    cortex_input = f"{cortex_input} [circled_ocr='{reg_ocr[:260]}']"
         except Exception:
             pass
 
@@ -774,6 +802,26 @@ class OmniOrchestrator:
                     if persona.is_anime_mode()
                     else "Spatial hand-gesture control offline, Ishu."
                 )
+                event_bus.publish_sync("ui/dialogue_update", {"user": user_instruction, "ultron": reply}, source="orchestrator")
+                ultron_voice.speak(reply, block=False)
+                return ExecutionResult(success=True, message=reply)
+            if "dial mode" in t_gest or "gesture dial" in t_gest:
+                mode_map = (
+                    ("volume", ("volume", "audio", "sound")),
+                    ("scroll", ("scroll",)),
+                    ("tab_scrub", ("tab", "tabs")),
+                    ("media", ("media", "music", "track")),
+                    ("blender_3d", ("blender", "3d")),
+                    ("resize_hud", ("resize", "hud")),
+                    ("auto", ("auto", "smart", "default")),
+                )
+                chosen_dial = "auto"
+                for m_key, kws in mode_map:
+                    if any(kw in t_gest for kw in kws):
+                        chosen_dial = m_key
+                        break
+                actual = gesture_controller_manager.set_dial_mode(chosen_dial)
+                reply = f"Gesture rotary dial switched to {actual.replace('_', ' ')} mode, Ishu."
                 event_bus.publish_sync("ui/dialogue_update", {"user": user_instruction, "ultron": reply}, source="orchestrator")
                 ultron_voice.speak(reply, block=False)
                 return ExecutionResult(success=True, message=reply)

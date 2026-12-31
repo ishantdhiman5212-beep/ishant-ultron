@@ -193,7 +193,8 @@ class LiveScreenVision:
 
         sct = None
         try:
-            sct = mss.mss()
+            sct_cls = getattr(mss, "MSS", None) or mss.mss
+            sct = sct_cls()
         except Exception as exc:
             logger.debug("LiveScreenVision thread-local MSS unavailable (%s).", exc)
 

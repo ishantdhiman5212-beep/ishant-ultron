@@ -23,6 +23,7 @@ from automation.win32_input import (
 )
 from core.event_bus import EventPriority, event_bus
 from core.state_store import state_store
+from vision_gesture.context_actions import context_action_resolver
 from vision_gesture.gesture_fsm import GestureFrameOutput, GestureStateEnum, SpatialGestureFSM
 from vision_gesture.hand_tracker import IsolatedHandTracker
 
@@ -74,6 +75,8 @@ class GestureControllerManager:
         self._shift_down = False
         self._last_timestamp_ns = 0
         self._last_frame_mono = 0.0
+        self._last_lframe_pub_ts = 0.0
+        self._last_subframe_mono = 0.0
         self.dial_mode: str = "auto"
         self._tab_dial_accum: float = 0.0
         self._media_dial_accum: float = 0.0
@@ -100,6 +103,14 @@ class GestureControllerManager:
             "fps": 0.0,
             "speed_px_s": 0.0,
             "last_action_label": "",
+            "depth_cm": 0.0,
+            "palm_pitch_deg": 0.0,
+            "palm_yaw_deg": 0.0,
+            "palm_roll_deg": 0.0,
+            "glyph_name": "",
+            "clutch_active": False,
+            "roll_delta_deg": 0.0,
+            "app_context": "desktop",
         }
         self.on_state_changed: Optional[Callable[[bool], None]] = None
 
@@ -115,7 +126,7 @@ class GestureControllerManager:
     )
 
     def set_dial_mode(self, mode: str) -> str:
-        allowed = ("auto", "scroll", "volume", "tab_scrub", "media", "blender_3d")
+        allowed = ("auto", "scroll", "volume", "tab_scrub", "media", "blender_3d", "resize_hud")
         norm = str(mode or "auto").strip().lower()
         if norm not in allowed:
             norm = "auto"
@@ -200,6 +211,15 @@ class GestureControllerManager:
 
     def handle_frame_output(self, out: GestureFrameOutput, frame_dt: float = 0.016) -> None:
         """Applies one `GestureFrameOutput` frame to OS cursor, scroll, tabs, radial wheel, and 3D modal controls."""
+        app_ctx, app_exe = context_action_resolver.get_context(force_refresh=(out.state in (
+            GestureStateEnum.AIR_DIAL_ROTARY,
+            GestureStateEnum.AIR_GLYPH_RUNE,
+            GestureStateEnum.RING_PINCH_ACTION,
+            GestureStateEnum.BIMANUAL_CLAP_MERGE,
+            GestureStateEnum.BIMANUAL_STEERING_6DOF,
+        )))
+        state_store.update_gesture(app_context=app_ctx)
+
         # Update live telemetry cache for 60 FPS Stark Holo Overlay & HUD Console
         with self._hud_telem_lock:
             self._latest_hud_telemetry.update(
@@ -222,6 +242,14 @@ class GestureControllerManager:
                     "direction": out.direction,
                     "fps": state_store.snapshot().gesture.fps,
                     "speed_px_s": out.speed_px_s,
+                    "depth_cm": out.depth_cm,
+                    "palm_pitch_deg": out.palm_pitch_deg,
+                    "palm_yaw_deg": out.palm_yaw_deg,
+                    "palm_roll_deg": out.palm_roll_deg,
+                    "glyph_name": out.glyph_name,
+                    "clutch_active": out.clutch_active,
+                    "roll_delta_deg": out.roll_delta_deg,
+                    "app_context": app_ctx,
                 }
             )
 
@@ -244,11 +272,17 @@ class GestureControllerManager:
         if out.state == GestureStateEnum.STARK_RADIAL_MENU:
             return
 
+        if out.state == GestureStateEnum.PALM_CLUTCH_PAUSE:
+            self._release_modal_holds()
+            self._record_action("CLUTCH // RECENTER")
+            return
+
         if not self.inject_os_input:
             return
 
         if win32_input.check_user_mouse_override():
             self._release_modal_holds()
+            self._record_action("MOUSE OVERRIDE (3s)")
             return
 
         if out.event == "tab_next":
@@ -264,6 +298,11 @@ class GestureControllerManager:
             win32_input.scroll(out.scroll_clicks)
             return
         if out.modal_action == "wheel_zoom" and out.zoom_ticks:
+            if self.dial_mode == "resize_hud":
+                if self._hud is not None and hasattr(self._hud, "queue_gesture_resize"):
+                    self._hud.queue_gesture_resize(spread_step=float(out.zoom_ticks) * 0.25)
+                self._record_action("HUD ZOOM +" if out.zoom_ticks > 0 else "HUD ZOOM -")
+                return
             fg_zoom = win32_input.get_foreground_info()
             exe_zoom = str((fg_zoom or {}).get("exe") or "").lower()
             is_app_zoom = any(k in exe_zoom for k in ("msedge", "chrome", "firefox", "code", "explorer", "winword", "excel", "powerpnt", "notepad"))
@@ -280,6 +319,16 @@ class GestureControllerManager:
 
         # SERAPHIM-APEX v30.0 & STARK-MARK-X Whole-PC Actuation Hooks
         if out.state == GestureStateEnum.AIR_DIAL_ROTARY and abs(out.dial_delta_deg) >= 3.5:
+            if self.dial_mode == "resize_hud":
+                if self._hud is not None and hasattr(self._hud, "queue_gesture_resize"):
+                    self._hud.queue_gesture_resize(dial_delta_deg=float(out.dial_delta_deg))
+                self._record_action(f"HUD SIZE {out.dial_delta_deg:+.1f}°")
+                event_bus.publish(
+                    "gesture/spatiotemporal",
+                    {"mode": "RESIZE_HUD", "source": "AIR_DIAL_ROTARY", "dial_delta_deg": out.dial_delta_deg},
+                    source="gesture_controller",
+                )
+                return
             if self.dial_mode == "volume":
                 steps = max(1, min(3, int(round(abs(out.dial_delta_deg) / 7.0))))
                 vkey = "volume_up" if out.dial_delta_deg > 0 else "volume_down"
@@ -306,11 +355,75 @@ class GestureControllerManager:
                     self._media_dial_accum = 0.0
                     win32_input.press_key("media_prev")
                     self._record_action("MEDIA: PREV")
+            elif self.dial_mode == "auto" and app_ctx == "media":
+                steps = max(1, min(3, int(round(abs(out.dial_delta_deg) / 7.0))))
+                vkey = "volume_up" if out.dial_delta_deg > 0 else "volume_down"
+                for _ in range(steps):
+                    win32_input.press_key(vkey)
+                self._record_action(f"MEDIA VOL {'+' if out.dial_delta_deg > 0 else '-'}{steps}")
+            elif self.dial_mode == "auto" and app_ctx == "presentation":
+                slide_key = "right" if out.dial_delta_deg > 0 else "left"
+                win32_input.press_key(slide_key)
+                self._record_action(f"SLIDE {'NEXT' if out.dial_delta_deg > 0 else 'PREV'}")
             else:
                 ticks = max(-5, min(5, int(round(out.dial_delta_deg / 7.0)))) or (1 if out.dial_delta_deg > 0 else -1)
                 win32_input.smooth_scroll(ticks)
                 self._record_action(f"DIAL {out.dial_delta_deg:+.1f}°")
-            event_bus.publish("gesture/spatiotemporal", {"mode": "AIR_DIAL_ROTARY", "delta_deg": out.dial_delta_deg, "dial_mode": self.dial_mode}, source="gesture_controller")
+            event_bus.publish("gesture/spatiotemporal", {"mode": "AIR_DIAL_ROTARY", "delta_deg": out.dial_delta_deg, "dial_mode": self.dial_mode, "app_context": app_ctx}, source="gesture_controller")
+            return
+
+        if out.state == GestureStateEnum.AIR_GLYPH_RUNE:
+            g_dir = out.direction
+            if g_dir == "confirm":
+                staged = getattr(state_store.snapshot().brain, "staged_proactive_action", None)
+                if staged:
+                    event_bus.publish("sentinel/flick_confirm", {"staged": staged}, priority=EventPriority.HIGH, source="gesture_controller")
+                    self._record_action("RUNE ✓ CONFIRM")
+                else:
+                    win32_input.press_key("enter")
+                    self._record_action("RUNE ✓ ENTER")
+            elif g_dir == "undo":
+                if app_ctx == "blender":
+                    self._fsm._push_blender_shm_cmd(6)
+                win32_input.send_hotkey(["ctrl", "z"])
+                self._record_action("RUNE Z // UNDO")
+            elif g_dir == "maximize":
+                if app_ctx == "blender":
+                    win32_input.send_hotkey(["ctrl", "space"])
+                else:
+                    win32_input.send_hotkey(["win", "up"])
+                self._record_action("RUNE ^ // MAXIMIZE")
+            event_bus.publish("gesture/air_glyph", {"glyph": out.glyph_name, "direction": g_dir, "app_context": app_ctx}, source="gesture_controller")
+            return
+
+        if out.state == GestureStateEnum.RING_PINCH_ACTION:
+            if app_ctx == "blender":
+                self._fsm._push_blender_shm_cmd(5, param_val=0.25)
+                win32_input.press_key("e")
+                self._record_action("RING // EXTRUDE")
+            else:
+                win32_input.send_hotkey(["ctrl", "c"])
+                self._record_action("RING // COPY")
+            event_bus.publish("gesture/spatiotemporal", {"mode": "RING_PINCH_ACTION", "app_context": app_ctx}, source="gesture_controller")
+            return
+
+        if out.state == GestureStateEnum.PINKY_PINCH_VOICE:
+            self._record_action("PINKY // ULTRON VOICE")
+            event_bus.publish(
+                "gesture/stark_voice_trigger",
+                {"cursor_xy": out.cursor_xy, "source": "pinky_pinch_ptt"},
+                priority=EventPriority.HIGH,
+                source="gesture_controller",
+            )
+            return
+
+        if out.state == GestureStateEnum.BIMANUAL_STEERING_6DOF:
+            self._record_action(f"6-DOF STEER {out.roll_delta_deg:+.1f}°")
+            event_bus.publish(
+                "blender/gesture_6dof",
+                {"state": "BIMANUAL_STEERING_6DOF", "roll_delta_deg": out.roll_delta_deg, "app_context": app_ctx},
+                source="gesture_controller",
+            )
             return
         if out.state == GestureStateEnum.WINDOW_GRAB:
             if out.modal_action.startswith("window_snap_") and out.direction in ("left", "right", "up", "down"):
@@ -337,6 +450,16 @@ class GestureControllerManager:
             event_bus.publish("gesture/spatiotemporal", {"mode": "THUMB_COMMAND", "direction": out.direction}, source="gesture_controller")
             return
         if out.state == GestureStateEnum.BIMANUAL_SPREAD:
+            if self.dial_mode == "resize_hud":
+                if self._hud is not None and hasattr(self._hud, "queue_gesture_resize"):
+                    self._hud.queue_gesture_resize(spread_step=1.0)
+                self._record_action("HUD SPREAD +16%")
+                event_bus.publish(
+                    "gesture/spatiotemporal",
+                    {"mode": "RESIZE_HUD", "source": "BIMANUAL_SPREAD"},
+                    source="gesture_controller",
+                )
+                return
             win32_input.send_hotkey(["win", "tab"])
             self._record_action("TASK VIEW")
             event_bus.publish("gesture/spatiotemporal", {"mode": "BIMANUAL_SPREAD"}, source="gesture_controller")
@@ -345,6 +468,10 @@ class GestureControllerManager:
             if self._hud is not None and hasattr(self._hud, "set_spatial_selection_box"):
                 self._hud.set_spatial_selection_box(out.lframe_bbox, "BIMANUAL_L_FRAME")
             event_bus.publish("gesture/spatiotemporal", {"mode": "BIMANUAL_L_FRAME", "bbox": out.lframe_bbox}, source="gesture_controller")
+            now_lf = time.monotonic()
+            if (now_lf - self._last_lframe_pub_ts) >= 0.45:
+                self._last_lframe_pub_ts = now_lf
+                event_bus.publish("gesture/lframe_capture", {"bbox": out.lframe_bbox}, source="gesture_controller")
             return
         if out.state == GestureStateEnum.AIR_LASSO_CIRCLE and out.lasso_bbox is not None:
             if self._hud is not None and hasattr(self._hud, "set_spatial_selection_box"):
@@ -494,6 +621,15 @@ class GestureControllerManager:
                     except Exception:
                         pass
                     self.handle_frame_output(out, frame_dt=frame_dt)
+                elif self._last_frame_mono > 0.0 and self.inject_os_input:
+                    dt_sub = now_mono - self._last_frame_mono
+                    if 0.008 <= dt_sub <= 0.040 and (now_mono - self._last_subframe_mono) >= 0.008:
+                        interp = self._fsm.predict_interpolated_cursor(dt_sub)
+                        if interp is not None and not win32_input.check_user_mouse_override():
+                            self._last_subframe_mono = now_mono
+                            ix, iy = int(round(interp.cursor_xy[0])), int(round(interp.cursor_xy[1]))
+                            if ix > 0 or iy > 0:
+                                win32_input.move_mouse_abs(ix, iy)
             self._stop_evt.wait(timeout=sleep_dt)
 
     def list_cameras(self, force_refresh: bool = True) -> list[Dict[str, Any]]:

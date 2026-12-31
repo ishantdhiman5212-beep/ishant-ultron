@@ -37,7 +37,7 @@ DEICTIC_CAPACITY = 300  # 5.0 seconds @ 60 Hz
 MOTOR_VOCAL_SYNC_OFFSET_NS = 85_000_000  # 85 ms motor-vocal lead time
 
 _DEICTIC_TRIGGER_RE = re.compile(
-    r"\b(?:this|that|here|there|selected|pointed)\b",
+    r"\b(?:this|that|here|there|selected|pointed|circled|framed)\b",
     re.I,
 )
 
@@ -206,6 +206,13 @@ class DeicticCoRefResolver:
 
     def __init__(self, spatial_buffer: Optional[DeicticSpatialBuffer] = None) -> None:
         self.buffer = spatial_buffer or DeicticSpatialBuffer(use_shm=True)
+        self._last_region_capture: Optional[Dict[str, Any]] = None
+        self._last_region_ts: float = 0.0
+
+    def get_recent_region_capture(self, max_age_sec: float = 45.0) -> Optional[Dict[str, Any]]:
+        if self._last_region_capture is not None and (time.monotonic() - self._last_region_ts) <= max_age_sec:
+            return dict(self._last_region_capture)
+        return None
 
     @staticmethod
     def contains_deictic(text: str) -> bool:
@@ -316,6 +323,53 @@ class DeicticCoRefResolver:
             pass
         return None
 
+    def resolve_region_bbox(self, bbox: Tuple[int, int, int, int]) -> Dict[str, Any]:
+        """
+        HYPER-GESTURE APEX v38.0: Captures & extracts text/UIA context inside an
+        `AIR_LASSO_CIRCLE` or `BIMANUAL_L_FRAME` bounding box strictly on CPU (0 MB VRAM).
+        """
+        if not bbox or len(bbox) != 4:
+            return {"bbox": bbox, "ocr_text": "", "center_xy": (0, 0), "uia_element": None}
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        lx, rx = min(x1, x2), max(x1, x2)
+        ty, by = min(y1, y2), max(y1, y2)
+        cx, cy = (lx + rx) // 2, (ty + by) // 2
+        w, h = max(12, rx - lx), max(12, by - ty)
+
+        uia_info = None
+        try:
+            from automation.win_uia import win_uia
+
+            uia_info = win_uia.element_from_point(cx, cy)
+        except Exception:
+            uia_info = None
+
+        ocr_text = ""
+        try:
+            import mss
+            from automation.live_screen_observer import get_rapid_ocr_engine
+
+            with mss.MSS() as sct:
+                raw = sct.grab({"left": lx, "top": ty, "width": w, "height": h})
+                img_np = np.asarray(raw, dtype=np.uint8)[:, :, :3]
+            engine = get_rapid_ocr_engine()
+            if engine is not None:
+                res, _ = engine(img_np)
+                if res:
+                    ocr_text = " ".join(str(item[1]).strip() for item in res if len(item) >= 2 and str(item[1]).strip())
+        except Exception:
+            ocr_text = ""
+
+        res_region = {
+            "bbox": (lx, ty, rx, by),
+            "center_xy": (cx, cy),
+            "ocr_text": ocr_text[:600],
+            "uia_element": uia_info,
+        }
+        self._last_region_capture = dict(res_region)
+        self._last_region_ts = time.monotonic()
+        return res_region
+
     def resolve_for_utterance(
         self,
         text: str,
@@ -325,7 +379,7 @@ class DeicticCoRefResolver:
     ) -> Optional[Dict[str, Any]]:
         """
         Resolves deictic references via velocity-valley inflection scanning around `t_trigger - 85ms`,
-        probing UIA element metadata at `(x, y)` without modifying active foreground focus.
+        probing UIA element metadata and any recent Lasso/L-Frame region OCR without changing focus.
         """
         m = _DEICTIC_TRIGGER_RE.search(text or "")
         if not m:
@@ -334,7 +388,25 @@ class DeicticCoRefResolver:
         t_ref = int(utterance_ts_ns if utterance_ts_ns is not None else time.perf_counter_ns())
         if word_timestamps_ns and tok in word_timestamps_ns:
             t_ref = int(word_timestamps_ns[tok])
-        return self.resolve_at_timestamp(t_ref, trigger=tok)
+        res = self.resolve_at_timestamp(t_ref, trigger=tok)
+        recent_reg = self.get_recent_region_capture(max_age_sec=45.0)
+        if recent_reg is not None:
+            if res is None:
+                bb = recent_reg.get("bbox") or (0, 0, 0, 0)
+                cxy = recent_reg.get("center_xy") or (
+                    (int(bb[0]) + int(bb[2])) // 2,
+                    (int(bb[1]) + int(bb[3])) // 2,
+                )
+                res = {
+                    "trigger": tok,
+                    "lookup_ts_ns": t_ref,
+                    "cursor_x": int(cxy[0]),
+                    "cursor_y": int(cxy[1]),
+                    "uia_element": recent_reg.get("uia_element"),
+                    "confidence": 0.94,
+                }
+            res["region_capture"] = recent_reg
+        return res
 
 
 deictic_spatial_buffer = DeicticSpatialBuffer(use_shm=True)

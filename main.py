@@ -10,6 +10,7 @@ import re
 import time
 import signal
 import logging
+from logging.handlers import RotatingFileHandler
 import threading
 from typing import Optional
 from PySide6.QtCore import QObject, Signal
@@ -42,7 +43,7 @@ log_dir = settings.DATA_ROOT / "runtime_cache"
 log_dir.mkdir(parents=True, exist_ok=True)
 log_file = log_dir / "ultron.log"
 
-_main_log_handlers = [logging.FileHandler(str(log_file), encoding="utf-8")]
+_main_log_handlers = [RotatingFileHandler(str(log_file), maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")]
 if sys.stdout is not None:
     _main_log_handlers.insert(0, logging.StreamHandler(sys.stdout))
 

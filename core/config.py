@@ -7,9 +7,10 @@ audio/vision pipeline budgets, and storage quotas.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
-from typing import List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -175,6 +176,13 @@ class UltronSettings(BaseSettings):
     GESTURE_CV_DOWNSCALE: Tuple[int, int] = Field(default=(640, 360))
 
     HUD_UPDATE_INTERVAL_MS: int = Field(default=16, description="60 FPS HUD refresh rate")
+    GESTURE_HUD_WIDTH: int = Field(default=380, description="Default Side-Docked Gesture Camera HUD width (Preset M)")
+    GESTURE_HUD_HEIGHT: int = Field(default=214, description="Default Side-Docked Gesture Camera HUD height (Preset M)")
+    GESTURE_HUD_DOCK_SIDE: str = Field(default="right", description="Gesture Camera HUD screen dock edge ('right' | 'left')")
+    GESTURE_HUD_MIN_WIDTH: int = Field(default=200)
+    GESTURE_HUD_MIN_HEIGHT: int = Field(default=120)
+    GESTURE_HUD_MAX_WIDTH: int = Field(default=960)
+    GESTURE_HUD_MAX_HEIGHT: int = Field(default=540)
     WIN32_RAM_TRIM_INTERVAL_SEC: int = Field(default=300)
 
     def get_groq_keys(self) -> List[str]:
@@ -222,3 +230,50 @@ if not settings.GEMINI_API_KEY and settings.GOOGLE_API_KEY_1:
 
 settings.WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 settings.DATA_ROOT.mkdir(parents=True, exist_ok=True)
+
+
+def _gesture_hud_prefs_path() -> Path:
+    return settings.DATA_ROOT / "gesture_hud_prefs.json"
+
+
+def load_gesture_hud_prefs() -> Dict[str, Any]:
+    """Loads persisted gesture camera HUD width, height, and dock side cleanly."""
+    p = _gesture_hud_prefs_path()
+    if p.exists():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                w = max(settings.GESTURE_HUD_MIN_WIDTH, min(settings.GESTURE_HUD_MAX_WIDTH, int(raw.get("width", settings.GESTURE_HUD_WIDTH))))
+                h = max(settings.GESTURE_HUD_MIN_HEIGHT, min(settings.GESTURE_HUD_MAX_HEIGHT, int(raw.get("height", settings.GESTURE_HUD_HEIGHT))))
+                side = str(raw.get("dock_side", settings.GESTURE_HUD_DOCK_SIDE)).strip().lower()
+                if side not in ("left", "right"):
+                    side = "right"
+                settings.GESTURE_HUD_WIDTH = w
+                settings.GESTURE_HUD_HEIGHT = h
+                settings.GESTURE_HUD_DOCK_SIDE = side
+                return {"width": w, "height": h, "dock_side": side}
+        except Exception:
+            pass
+    return {
+        "width": int(settings.GESTURE_HUD_WIDTH),
+        "height": int(settings.GESTURE_HUD_HEIGHT),
+        "dock_side": str(settings.GESTURE_HUD_DOCK_SIDE),
+    }
+
+
+def save_gesture_hud_prefs(width: int, height: int, dock_side: Optional[str] = None) -> Dict[str, Any]:
+    """Updates `settings` in-place and persists gesture HUD geometry across restarts."""
+    w = max(settings.GESTURE_HUD_MIN_WIDTH, min(settings.GESTURE_HUD_MAX_WIDTH, int(width)))
+    h = max(settings.GESTURE_HUD_MIN_HEIGHT, min(settings.GESTURE_HUD_MAX_HEIGHT, int(height)))
+    side = str(dock_side if dock_side is not None else settings.GESTURE_HUD_DOCK_SIDE).strip().lower()
+    if side not in ("left", "right"):
+        side = "right"
+    settings.GESTURE_HUD_WIDTH = w
+    settings.GESTURE_HUD_HEIGHT = h
+    settings.GESTURE_HUD_DOCK_SIDE = side
+    data = {"width": w, "height": h, "dock_side": side}
+    try:
+        _gesture_hud_prefs_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    return data

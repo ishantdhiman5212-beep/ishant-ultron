@@ -601,64 +601,66 @@ class LiveScreenObserver:
         try:
             import mss
 
-            sct = mss.mss()
+            sct_cls = getattr(mss, "MSS", None) or mss.mss
+            sct = sct_cls()
         except Exception as exc:
             logger.debug("LiveScreenObserver MSS init skipped: %s", exc)
 
-        while not self._stop_event.is_set() and self._enabled:
-            fg = win32_input.get_foreground_info()
-            tick_sec = self._get_tick_interval_sec(fg)
-            try:
-                from core.state_machine import AgentState, state_machine
+        try:
+            while not self._stop_event.is_set() and self._enabled:
+                fg = win32_input.get_foreground_info()
+                tick_sec = self._get_tick_interval_sec(fg)
+                try:
+                    from core.state_machine import AgentState, state_machine
 
-                if state_machine.current_state == AgentState.SLEEP:
-                    self._stop_event.wait(timeout=1.0)
+                    if state_machine.current_state == AgentState.SLEEP:
+                        self._stop_event.wait(timeout=1.0)
+                        continue
+                except Exception:
+                    pass
+
+                frame_bgr = self._capture_monitor_bgr(sct) if sct is not None else None
+                if frame_bgr is None:
+                    if self._stop_event.wait(timeout=max(0.5, tick_sec)):
+                        break
                     continue
-            except Exception:
-                pass
+                dhash = compute_dhash_64x64(frame_bgr)
+                hwnd = int(fg.get("hwnd", 0) or 0)
+                with self._scene_lock:
+                    needs_change = (
+                        hwnd != self._prev_hwnd
+                        or self._prev_dhash is None
+                        or hamming_distance(dhash, self._prev_dhash) > 2
+                    )
+                if needs_change:
+                    # 180ms scroll-settle debounce before costly UIA/OCR pass
+                    if self._stop_event.wait(timeout=0.18):
+                        break
+                    settled = self._capture_monitor_bgr(sct) if sct is not None else None
+                    self.process_frame(
+                        settled if settled is not None else frame_bgr,
+                        fg_info=win32_input.get_foreground_info(),
+                        cursor_pos=win32_input.get_cursor_pos(),
+                        debounce_bypass=True,
+                        encode_webp=True,
+                    )
+                else:
+                    self.process_frame(
+                        frame_bgr,
+                        fg_info=fg,
+                        cursor_pos=win32_input.get_cursor_pos(),
+                        debounce_bypass=True,
+                        encode_webp=False,
+                    )
 
-            frame_bgr = self._capture_monitor_bgr(sct) if sct is not None else None
-            if frame_bgr is None:
-                if self._stop_event.wait(timeout=max(0.5, tick_sec)):
+                if self._stop_event.wait(timeout=tick_sec):
                     break
-                continue
-            dhash = compute_dhash_64x64(frame_bgr)
-            hwnd = int(fg.get("hwnd", 0) or 0)
-            with self._scene_lock:
-                needs_change = (
-                    hwnd != self._prev_hwnd
-                    or self._prev_dhash is None
-                    or hamming_distance(dhash, self._prev_dhash) > 2
-                )
-            if needs_change:
-                # 180ms scroll-settle debounce before costly UIA/OCR pass
-                if self._stop_event.wait(timeout=0.18):
-                    break
-                settled = self._capture_monitor_bgr(sct) if sct is not None else None
-                self.process_frame(
-                    settled if settled is not None else frame_bgr,
-                    fg_info=win32_input.get_foreground_info(),
-                    cursor_pos=win32_input.get_cursor_pos(),
-                    debounce_bypass=True,
-                    encode_webp=True,
-                )
-            else:
-                self.process_frame(
-                    frame_bgr,
-                    fg_info=fg,
-                    cursor_pos=win32_input.get_cursor_pos(),
-                    debounce_bypass=True,
-                    encode_webp=False,
-                )
-
-            if self._stop_event.wait(timeout=tick_sec):
-                break
-
-        if sct is not None:
-            try:
-                sct.close()
-            except Exception:
-                pass
+        finally:
+            if sct is not None:
+                try:
+                    sct.close()
+                except Exception:
+                    pass
 
     def get_scene(self) -> Optional[LiveScreenScene]:
         return state_store.live_screen_scene

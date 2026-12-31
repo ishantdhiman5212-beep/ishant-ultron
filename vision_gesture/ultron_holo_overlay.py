@@ -87,6 +87,11 @@ STARK_MODE_PALETTES: Dict[str, Tuple[Tuple[int, int, int], Tuple[int, int, int],
     "STARK_RADIAL_MENU": ((255, 196, 48), (0, 240, 255), "RADIAL MATRIX"),
     "WINDOW_GRAB": ((255, 168, 42), (0, 230, 255), "WIN SNAP GRAB"),
     "PALM_HALO_FREEZE": ((0, 255, 168), (160, 255, 230), "HALO ANCHOR"),
+    "PALM_CLUTCH_PAUSE": ((125, 165, 215), (255, 196, 64), "CLUTCH PAUSE"),
+    "AIR_GLYPH_RUNE": ((0, 255, 215), (255, 215, 75), "SPATIAL RUNE"),
+    "RING_PINCH_ACTION": ((255, 145, 72), (0, 235, 255), "RING CHORD"),
+    "PINKY_PINCH_VOICE": ((255, 85, 195), (0, 240, 255), "VOICE SUMMON"),
+    "BIMANUAL_STEERING_6DOF": ((120, 210, 255), (255, 196, 64), "6-DOF STEER"),
     "BIMANUAL_L_FRAME": ((82, 255, 150), (0, 236, 255), "L-FRAME CROP"),
     "AIR_LASSO_CIRCLE": ((90, 255, 175), (255, 208, 64), "LASSO SCAN"),
     "THREE_FINGER_SWIPE": ((0, 230, 255), (255, 180, 50), "DESK SWIPE"),
@@ -109,7 +114,7 @@ def mode_palette(mode: str) -> Tuple[QColor, QColor, str]:
 
 def draw_stark_hand_skeleton(
     painter: QPainter,
-    pts: List[Tuple[float, float, float]],
+    pts: Any,
     rect: QRectF,
     *,
     is_right: bool = True,
@@ -118,7 +123,7 @@ def draw_stark_hand_skeleton(
     accent: Optional[QColor] = None,
 ) -> None:
     """Renders full 21-point Stark holographic wireframe skeleton inside `rect`."""
-    if not pts or len(pts) < 21:
+    if pts is None or len(pts) < 21:
         return
     c_main = primary or (QColor(0, 232, 255) if is_right else QColor(80, 255, 182))
     c_acc = accent or QColor(255, 196, 58)
@@ -387,6 +392,8 @@ class UltronHoloProjectionOverlay(QWidget):
         fps = int(round(float(t.get("fps") or 0.0)))
         action = str(t.get("last_action_label") or "").strip()
         dial_mode = str(t.get("dial_mode") or "auto").upper()
+        depth_cm = float(t.get("depth_cm") or 0.0)
+        app_ctx = str(t.get("app_context") or "").upper()
 
         painter.setFont(self._font_title)
         painter.setPen(QColor(225, 248, 255))
@@ -396,8 +403,14 @@ class UltronHoloProjectionOverlay(QWidget):
         painter.setFont(self._font_badge)
         right_col = c_acc if action else c_main
         painter.setPen(right_col)
-        status_txt = action if action else f"{tag} | {dial_mode} | {fps}FPS"
-        painter.drawText(QRectF(px + 205, py, pw - 216, ph), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, status_txt[:22])
+        if action:
+            status_txt = action
+        elif depth_cm > 0.0:
+            ctx_bit = app_ctx if app_ctx and app_ctx != "DESKTOP" else dial_mode
+            status_txt = f"{tag} | {ctx_bit} | {int(round(depth_cm))}cm | {fps}FPS"
+        else:
+            status_txt = f"{tag} | {dial_mode} | {fps}FPS"
+        painter.drawText(QRectF(px + 205, py, pw - 216, ph), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, status_txt[:28])
 
     def _draw_cursor_trail(self, painter: QPainter, trail: List[Tuple[float, float]], c_main: QColor, c_acc: QColor) -> None:
         pts = [self._map_to_local(x, y) for (x, y) in trail[-12:]]

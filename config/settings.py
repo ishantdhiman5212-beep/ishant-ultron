@@ -6,6 +6,18 @@ so legacy `config.settings` imports and new `core.config` imports share one exac
 
 from __future__ import annotations
 
-from core.config import PROJECT_ROOT, UltronSettings, settings
+from core.config import (
+    PROJECT_ROOT,
+    UltronSettings,
+    load_gesture_hud_prefs,
+    save_gesture_hud_prefs,
+    settings,
+)
 
-__all__ = ["PROJECT_ROOT", "UltronSettings", "settings"]
+__all__ = [
+    "PROJECT_ROOT",
+    "UltronSettings",
+    "settings",
+    "load_gesture_hud_prefs",
+    "save_gesture_hud_prefs",
+]
